@@ -1,9 +1,12 @@
 #include "UiCanvas.h"
+#include "DevEnv.h"
 
 #include "dds.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -112,6 +115,7 @@ struct UiCanvas::Face {
     FT_Face face = nullptr;
     std::shared_ptr<std::vector<uint8_t>> data;    // FreeType reads the font from this memory
     float winAscent = 0, winDescent = 0;            // OS/2 usWinAscent / usWinDescent in font units (GDI's tmAscent / tmDescent)
+    float hheaSpan = 0;                             // hhea ascender - descender + lineGap in font units (GDI's tmExternalLeading)
     // GDI takes tmAscent / tmDescent from the font's VDMX table at the sizes it lists (yMax, -yMin of the 1:1 ratio group) and scales the
     // OS/2 win metrics only at other sizes: Conduit ITC Light (f1.lff) at em 20 gives 18 / 5 from VDMX where the win metrics round to
     // 17 / 5 (checked against this machine's GDI over em 14 - 24 for f1 / f2.lff). tmHeight feeds the line height (GetLineHeight).
@@ -120,11 +124,14 @@ struct UiCanvas::Face {
     struct Glyph {
         int32_t width = 0, height = 0;
         int32_t originX = 0;                        // texel column 0 relative to the pen
+        int32_t bearing = 0;                        // the left bearing (GDI's abcA)
+        int32_t blackBox = 1;                       // GDI's abcB (abcC = advance - bearing - blackBox)
         int32_t top = 0;                            // texel row 0 relative to the cell's top
         int32_t advance = 0;
         std::vector<uint8_t> alpha, grey;           // 4-bit values 0..15 (the game's A4R4G4B4 texel)
     };
     std::map<std::tuple<int32_t, uint32_t, bool, bool>, Glyph> glyphs;     // (em, code point, bold, shadow)
+    bool trueBold = false;                          // the family's own bold face: drawn as it is, without the synthetic bold
     ~Face() {
         if (face) FT_Done_Face(face);
     }
@@ -142,6 +149,8 @@ struct UiCanvas::Face {
         const TT_OS2* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
         winAscent = os2 ? float(os2->usWinAscent) : float(face->ascender);
         winDescent = os2 ? float(os2->usWinDescent) : float(-face->descender);
+        const TT_HoriHeader* hhea = static_cast<const TT_HoriHeader*>(FT_Get_Sfnt_Table(face, FT_SFNT_HHEA));
+        hheaSpan = hhea ? float(hhea->Ascender - hhea->Descender + hhea->Line_Gap) : winAscent + winDescent;
         FT_ULong length = 0;
         const FT_ULong tag = FT_MAKE_TAG('V', 'D', 'M', 'X');
         if (FT_Load_Sfnt_Table(face, tag, 0, nullptr, &length) != 0 || length < 6) return;
@@ -165,6 +174,13 @@ struct UiCanvas::Face {
         }
     }
     int32_t cellHeight(int32_t em) const { return ascent(em) + descent(em); }
+    // tmExternalLeading: the hhea line spacing beyond the win metrics, never negative - matches this machine's GDI for f1 / f2.lff at em
+    // 15 - 20 (Conduit 0; EurostileTRegExt 1 at em 15, 2 at 16 - 20).
+    int32_t externalLeading(int32_t em) const { return std::max(0, int32_t(std::lround((hheaSpan - winAscent - winDescent) * units(em)))); }
+    // The game's line height: gfxFontImpl + 0xa0 = tmHeight + tmExternalLeading (gfxFontImpl::Create 0x006ae9e0), which the multi-font's
+    // + 0x10 (FontUtil::GetLineHeight) takes the largest of. Lines are that far apart and UIText centres on it - "ACCOUNT LOGIN"
+    // (EurostileTRegExt bold em 20: 22 + 2) sat 1 px low with tmHeight alone (retail login trace, tabula_rasa.trace 2026-11-29).
+    int32_t lineSpacing(int32_t em) const { return cellHeight(em) + externalLeading(em); }
     int32_t internalLeading(int32_t em) const { return cellHeight(em) - em; }
     void setSize(int32_t em) {
         if (em == currentEm) return;
@@ -186,12 +202,32 @@ struct UiCanvas::Face {
         setSize(em);
         std::vector<uint8_t> cover;                 // the main glyph's coverage
         int32_t bw = 0, bh = 0, left = 0, top = 0;
+        bool hasOutline = false;
+        int32_t outlineA = 0, outlineB = 1;
+        bool hasInk = false;
+        int32_t inkA = 0, inkB = 1;
         // GDI's ANTIALIASED_QUALITY follows the font's gasp table: at sizes whose range lacks GASP_DOGRAY it draws hinted, without
         // antialiasing. The game's f1 / f2.lff have gasp (8: gray, 16: gridfit, above: both), so text of 9 - 16 pixels per em (the
         // chat entry, small labels) is solid 1-bit - drawn antialiased its periods and i-dots came out as single faint pixels.
         const FT_Int gasp = FT_Get_Gasp(face, FT_UInt(em));
         const bool mono = gasp != FT_GASP_NO_TABLE && !(gasp & FT_GASP_DO_GRAY);
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER | (mono ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL)) == 0) {
+        // The hinted outline's horizontal extent (GDI's ABC widths at monochrome sizes, see below).
+        FT_Int32 loadFlags = mono ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL;
+        bool loaded = FT_Load_Char(face, cp, loadFlags) == 0;
+        if (loaded && face->glyph->format == FT_GLYPH_FORMAT_OUTLINE && face->glyph->outline.n_points > 0) {
+            const FT_Outline& o = face->glyph->outline;
+            FT_Pos lo = o.points[0].x, hi = o.points[0].x;
+            for (short k = 1; k < o.n_points; ++k) {
+                lo = std::min(lo, o.points[k].x);
+                hi = std::max(hi, o.points[k].x);
+            }
+            outlineA = int32_t(std::ceil(double(lo) / 64.0 - 0.5));
+            outlineB = std::max(int32_t(std::floor(double(hi) / 64.0 + 0.5)) - outlineA, 1);
+            hasOutline = true;
+        }
+        if (loaded && face->glyph->format != FT_GLYPH_FORMAT_BITMAP)
+            loaded = FT_Render_Glyph(face->glyph, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL) == 0;
+        if (loaded) {
             const FT_GlyphSlot slot = face->glyph;
             const FT_Bitmap& bm = slot->bitmap;
             bw = int32_t(bm.width);
@@ -215,8 +251,49 @@ struct UiCanvas::Face {
                     cover[size_t(y) * size_t(bw) + size_t(x)] = bm.pixel_mode == FT_PIXEL_MODE_MONO
                                                                     ? ((bm.buffer[y * bm.pitch + (x >> 3)] >> (7 - (x & 7))) & 1 ? 255 : 0)
                                                                     : gdiLevel[bm.buffer[y * bm.pitch + x]];
+            // The antialiased glyph's black box: the columns holding a pixel GDI would draw - FreeType coverage of 6 / 255 or more
+            // (fitted, see the ABC note below); a 1-bit bitmap's set pixels.
+            int32_t first = -1, last = -1;
+            for (int32_t x = 0; x < bw; ++x) {
+                bool inked = false;
+                for (int32_t y = 0; y < bh && !inked; ++y)
+                    inked = bm.pixel_mode == FT_PIXEL_MODE_MONO ? ((bm.buffer[y * bm.pitch + (x >> 3)] >> (7 - (x & 7))) & 1) != 0
+                                                                : bm.buffer[y * bm.pitch + x] >= 6;
+                if (!inked) continue;
+                if (first < 0) first = x;
+                last = x;
+            }
+            if (first >= 0) {
+                hasInk = true;
+                inkA = left + first;
+                inkB = last - first + 1;
+            }
         }
-        if (bold) {                                 // synthetic bold: the coverage spread one pixel right, one pixel wider advance
+        // FreeType's bitmap can carry empty columns at either side (Conduit '5' at em 24: bitmap_left 1 with a blank first column): the
+        // glyph's cell is trimmed to its ink (the drawn pixels do not move; the bearing and black box are GDI's, below).
+        {
+            int32_t lead = 0, trail = 0;
+            auto columnEmpty = [&](int32_t x) {
+                for (int32_t y = 0; y < bh; ++y)
+                    if (cover[size_t(y) * size_t(bw) + size_t(x)] != 0) return false;
+                return true;
+            };
+            while (lead < bw && columnEmpty(lead)) ++lead;
+            if (lead < bw) {
+                while (trail < bw - lead && columnEmpty(bw - 1 - trail)) ++trail;
+                if (lead > 0 || trail > 0) {
+                    const int32_t nw = bw - lead - trail;
+                    std::vector<uint8_t> trimmed(size_t(nw) * size_t(bh));
+                    for (int32_t y = 0; y < bh; ++y)
+                        std::copy_n(cover.begin() + std::ptrdiff_t(size_t(y) * size_t(bw) + size_t(lead)), nw,
+                                    trimmed.begin() + std::ptrdiff_t(size_t(y) * size_t(nw)));
+                    cover.swap(trimmed);
+                    bw = nw;
+                    left += lead;
+                }
+            }
+        }
+        if (bold && !trueBold) {                    // synthetic bold: the coverage spread one pixel right, one pixel wider advance
             std::vector<uint8_t> wide(size_t(bw + 1) * size_t(bh), 0);
             for (int32_t y = 0; y < bh; ++y)
                 for (int32_t x = 0; x <= bw; ++x) {
@@ -233,6 +310,25 @@ struct UiCanvas::Face {
         g.width = bw + pad;
         g.height = bh + pad;
         g.originX = left;
+        // The bearing and black box GDI reports: the hinted outline's (above); an embedded bitmap's ink, a blank glyph 0 / 1.
+        // GDI's ABC widths as the game's glyph records hold them (GetCharABCWidthsW in gfxFontImpl::AddGlyph 0x006af200, on the DC with
+        // the 32-bit DIB selected - its antialiased metrics; without the DIB GDI reports monochrome ones). Fitted against this machine's
+        // GDI on such a DC (f1 / f2.lff, characters 33 - 126): at the gasp's monochrome sizes (9 - 16) the hinted outline's extent -
+        // A = its left edge rounded (a .5 down), B = its right edge rounded (a .5 up) less A, at least 1 - matches every glyph (1,504 of
+        // 1,504; the inked pixels only 91 %: EurostileTRegExt 'y' at em 13 inks 7 columns where GDI says B 8, C -1); at antialiased
+        // sizes (17 - 32) the columns FreeType covers by 6 / 255 or more match 96 % (2,892 of 3,008; the outline 77 %; the rest are
+        // pixels GDI's antialiasing draws differently). A blank glyph: 0, 1.
+        if (mono && hasOutline) {
+            g.bearing = outlineA;
+            g.blackBox = outlineB;
+        } else if (hasInk) {
+            g.bearing = inkA;
+            g.blackBox = inkB;
+        } else {
+            g.bearing = 0;
+            g.blackBox = 1;
+        }
+        if (bold && !trueBold && (hasOutline || hasInk)) g.blackBox += 1;
         g.top = ascent(em) - top;
         g.alpha.assign(size_t(g.width) * size_t(g.height), 0);
         g.grey.assign(g.alpha.size(), 0);
@@ -326,8 +422,10 @@ void startSystemFontIndex() {
                         FT_Face face = nullptr;
                         if (FT_New_Face(library, path.c_str(), k, &face) != 0) break;
                         faces = face->num_faces;
-                        if (face->family_name && (face->style_flags & (FT_STYLE_FLAG_BOLD | FT_STYLE_FLAG_ITALIC)) == 0)
-                            index.emplace(lowerAscii(face->family_name), SystemFontEntry{path, k});
+                        // Regular faces by family; bold (not italic) faces by "<family>|bold" (GDI's weight 700 match).
+                        const FT_Long style = face->family_name ? face->style_flags & (FT_STYLE_FLAG_BOLD | FT_STYLE_FLAG_ITALIC) : -1;
+                        if (style == 0) index.emplace(lowerAscii(face->family_name), SystemFontEntry{path, k});
+                        else if (style == FT_STYLE_FLAG_BOLD) index.emplace(lowerAscii(face->family_name) + "|bold", SystemFontEntry{path, k});
                         FT_Done_Face(face);
                     }
                 }
@@ -340,11 +438,26 @@ void startSystemFontIndex() {
 
 }  // namespace
 
-UiCanvas::Face* UiCanvas::face(const std::string& family) {
+// A bold request (GDI weight 700) takes the family's own bold face when one exists - GDI's font mapper picks Arial Bold (arialbd.ttf)
+// for Arial at 700 - and otherwise the regular face, drawn with the synthetic bold (the game's f1 / f2.lff have no bold face).
+UiCanvas::Face* UiCanvas::face(const std::string& family, bool bold) {
+    if (bold) {
+        const std::string key = family + "|bold";
+        auto it = faces_.find(key);
+        if (it == faces_.end()) it = faces_.emplace(key, loadFace(family, true)).first;
+        return it->second ? it->second.get() : face(family, false);
+    }
     auto it = faces_.find(family);
     if (it != faces_.end()) return it->second.get();
+    std::unique_ptr<Face> found = loadFace(family, false);
+    if (!found) missingFonts_.insert(family);
+    return (faces_[family] = std::move(found)).get();
+}
+
+std::unique_ptr<UiCanvas::Face> UiCanvas::loadFace(const std::string& family, bool bold) {
     if (!fontLibrary_) fontLibrary_ = std::make_unique<FontLibrary>();
-    if (!fontLibrary_->library) return (faces_[family] = nullptr).get();
+    if (!fontLibrary_->library) return nullptr;
+    const FT_Long wantedStyle = bold ? FT_STYLE_FLAG_BOLD : 0;
     if (!fontFilesListed_) {
         fontFilesListed_ = true;
         // The game's own fonts first (Definitions/Fonts LoadedFontFile: TrueType files in data\misc); the system's come from systemFontIndex below.
@@ -370,14 +483,14 @@ UiCanvas::Face* UiCanvas::face(const std::string& family) {
             if (in) data->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         if (data->empty()) continue;
-        // Every face of the file (collections hold several); a regular face of the family.
+        // Every face of the file (collections hold several); a face of the family with the wanted style (regular, or bold).
         FT_Long faces = 1;
         for (FT_Long index = 0; index < faces && !found; ++index) {
             FT_Face ftFace = nullptr;
             if (FT_New_Memory_Face(fontLibrary_->library, data->data(), FT_Long(data->size()), index, &ftFace) != 0) break;
             faces = ftFace->num_faces;
             const bool match = ftFace->family_name && lowerAscii(ftFace->family_name) == wanted &&
-                               (ftFace->style_flags & (FT_STYLE_FLAG_BOLD | FT_STYLE_FLAG_ITALIC)) == 0;
+                               (ftFace->style_flags & (FT_STYLE_FLAG_BOLD | FT_STYLE_FLAG_ITALIC)) == wantedStyle;
             if (!match) {
                 FT_Done_Face(ftFace);
                 continue;
@@ -398,7 +511,8 @@ UiCanvas::Face* UiCanvas::face(const std::string& family) {
     if (!found) {
         startSystemFontIndex();
         const auto& index = systemFontIndexFuture().get();
-        auto it = index.find(wanted);
+        const std::string styleKey = bold ? "|bold" : "";
+        auto it = index.find(wanted + styleKey);
         static const std::map<std::string, std::vector<std::string>> substitutes = {
             {"arial", {"liberation sans", "arimo", "nimbus sans", "dejavu sans"}},
             {"ms ui gothic", {"noto sans cjk jp", "source han sans jp", "ipagothic", "droid sans fallback"}},
@@ -406,13 +520,19 @@ UiCanvas::Face* UiCanvas::face(const std::string& family) {
         if (it == index.end())
             if (const auto sub = substitutes.find(wanted); sub != substitutes.end())
                 for (const std::string& name : sub->second)
-                    if ((it = index.find(name)) != index.end()) break;
+                    if ((it = index.find(name + styleKey)) != index.end()) break;
         if (it != index.end()) {
+            // FreeType reads the file as it needs it: MS UI Gothic (msgothic.ttc) is 11 MB, which the CJK ranges of every multi-font
+            // brought into memory whether any CJK text was shown or not. A path the C library cannot open (not in the ANSI code page)
+            // is read into memory as before.
             auto data = std::make_shared<std::vector<uint8_t>>();
-            std::ifstream in(std::filesystem::u8path(it->second.path), std::ios::binary);
-            if (in) data->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             FT_Face ftFace = nullptr;
-            if (!data->empty() && FT_New_Memory_Face(fontLibrary_->library, data->data(), FT_Long(data->size()), it->second.index, &ftFace) == 0) {
+            if (FT_New_Face(fontLibrary_->library, it->second.path.c_str(), it->second.index, &ftFace) != 0) {
+                ftFace = nullptr;
+                std::ifstream in(std::filesystem::u8path(it->second.path), std::ios::binary);
+                if (in) data->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            if (ftFace || (!data->empty() && FT_New_Memory_Face(fontLibrary_->library, data->data(), FT_Long(data->size()), it->second.index, &ftFace) == 0)) {
                 found = std::make_unique<Face>();
                 found->face = ftFace;
                 found->data = data;
@@ -420,8 +540,8 @@ UiCanvas::Face* UiCanvas::face(const std::string& family) {
             }
         }
     }
-    if (!found) missingFonts_.insert(family);
-    return (faces_[family] = std::move(found)).get();
+    if (found) found->trueBold = bold;
+    return found;
 }
 
 // ------------------------------------------------------------------------------------------
@@ -708,6 +828,23 @@ UiCanvas::Placed UiCanvas::place(const tr::XmlNode& widget, const Placed& parent
     const int32_t x = parent.rect.x0 + int32_t(float(px + offsetX - cx + dx) * parent.sx);
     const int32_t y = parent.rect.y0 + int32_t(float(py + offsetY - cy + dy) * parent.sy);
     out.rect = Rect{x, y, x + int32_t(float(drawnW) * parent.sx), y + int32_t(float(drawnH) * parent.sy)};
+    // A Window is drawn in its own window space (the game's PalantirWindow): its children's pixels are rounded from its origin.
+    out.windowX = widget.tag == "Window" ? x : parent.windowX;
+    out.windowY = widget.tag == "Window" ? y : parent.windowY;
+    std::copy(parent.outerWindowX, parent.outerWindowX + 4, out.outerWindowX);
+    std::copy(parent.outerWindowY, parent.outerWindowY + 4, out.outerWindowY);
+    out.outerWindows = parent.outerWindows;
+    if (widget.tag == "Window") {
+        // The enclosing window becomes an outer one (the oldest dropped past four - no shipped layout nests that deep).
+        if (out.outerWindows == 4) {
+            std::copy(out.outerWindowX + 1, out.outerWindowX + 4, out.outerWindowX);
+            std::copy(out.outerWindowY + 1, out.outerWindowY + 4, out.outerWindowY);
+            --out.outerWindows;
+        }
+        out.outerWindowX[out.outerWindows] = parent.windowX;
+        out.outerWindowY[out.outerWindows] = parent.windowY;
+        ++out.outerWindows;
+    }
     // The render context colour the widget's children draw with: its colour x its parent's context colour (FUN_008aee70).
     uint8_t own[4];
     ownColour(widget, own);
@@ -752,11 +889,35 @@ struct UiCanvas::Target {
     float sx = 1, sy = 1;                      // pixels per logical unit
     std::vector<float> rgb;                    // 0..1 as the 8-bit frame buffer holds it
     enum class Blend : uint8_t { Alpha, Additive, One };
-    // A logical rectangle in pixels (edges rounded).
-    Rect pixels(const Rect& r) const {
-        return Rect{int32_t(std::lround(float(r.x0) * sx)), int32_t(std::lround(float(r.y0) * sy)), int32_t(std::lround(float(r.x1) * sx)),
-                    int32_t(std::lround(float(r.y1) * sy))};
+    // The logical origin of the Window being drawn (see Placed::windowX) and its pixel origin: the outer windows' origins rounded step
+    // by step (each window's pixels = its parent window's + round(offset from it x s): Window::Draw moves the PalantirWindow by its
+    // screen rect less its parent window's, Widget::UpdateScreenRect builds a rect from its parent's in pixels - 2007 PDB build). With
+    // the absolute origin rounded the Performance Tracker (a Window at 1294 in TrackerWindow at 1296) sat 1 px left of retail at
+    // 1920 x 1080 (round(1294 s) = 1456, the game's round(1296 s) + round(-2 s) = 1457; tabula_rasa.1.trace, 2026-12-06).
+    int32_t originX = 0, originY = 0;
+    int32_t originPxX = 0, originPxY = 0;
+    void setWindow(const Placed& placed) {
+        originX = placed.windowX;
+        originY = placed.windowY;
+        int32_t lastX = 0, lastY = 0;
+        originPxX = originPxY = 0;
+        for (uint8_t i = 0; i <= placed.outerWindows; ++i) {
+            const int32_t ox = i < placed.outerWindows ? placed.outerWindowX[i] : placed.windowX;
+            const int32_t oy = i < placed.outerWindows ? placed.outerWindowY[i] : placed.windowY;
+            originPxX += int32_t(std::lround(float(ox - lastX) * sx));
+            originPxY += int32_t(std::lround(float(oy - lastY) * sy));
+            lastX = ox;
+            lastY = oy;
+        }
     }
+    // A logical rectangle in pixels, rounded the game's way: the window's origin is rounded on its own and every edge inside it is
+    // rounded relative to that origin (VERIFIED in a retail login-screen trace, tabula_rasa.nov29.trace call 2033471: LoginWindow's
+    // vertex shader origin c0 = 478.5 = round(426 x 1920 / 1706) - 0.5, its Frame's corner at window-local 856 = round(761 x s), the
+    // Frame's centre piece spanning round(777 x s) .. round(1179 x s) = 874 .. 1327 within the window). Rounding the absolute
+    // position instead put everything in that window 1 px right (1336 for the frame's corner where the game has 479 + 856).
+    int32_t pxX(int32_t v) const { return originPxX + int32_t(std::lround(float(v - originX) * sx)); }
+    int32_t pxY(int32_t v) const { return originPxY + int32_t(std::lround(float(v - originY) * sy)); }
+    Rect pixels(const Rect& r) const { return Rect{pxX(r.x0), pxY(r.y0), pxX(r.x1), pxY(r.y1)}; }
     void blend(int32_t x, int32_t y, float r, float g, float b, float a, Blend mode) {
         float* p = &rgb[(size_t(y) * size_t(width) + size_t(x)) * 3];
         switch (mode) {
@@ -773,32 +934,57 @@ struct UiCanvas::Target {
     }
 };
 
+namespace {
+bool decodeUiTexture(const tr::AssetLibrary* assets, const std::string& name, int32_t& width, int32_t& height, std::vector<uint8_t>& rgba) {
+    tr::Bytes bytes;
+    if (!assets || !assets->tryRead(name, bytes)) return false;
+    try {
+        tr::DdsHeader header;
+        const std::vector<tr::Rgba8> pixels = tr::decodeDds(bytes, header);
+        width = int32_t(header.width);
+        height = int32_t(header.height);
+        rgba.resize(pixels.size() * 4);
+        for (size_t k = 0; k < pixels.size(); ++k) {
+            rgba[k * 4 + 0] = pixels[k].red;
+            rgba[k * 4 + 1] = pixels[k].green;
+            rgba[k * 4 + 2] = pixels[k].blue;
+            rgba[k * 4 + 3] = pixels[k].alpha;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[ui] image %s did not decode: %s\n", name.c_str(), e.what());
+        return false;
+    }
+}
+}  // namespace
+
+const std::vector<uint8_t>& UiCanvas::Image::pixels() const {
+    if (rgba.empty() && !file.empty()) {
+        int32_t w = 0, h = 0;
+        if (!decodeUiTexture(assets, file, w, h, rgba) || w != width || h != height) {
+            // Drawn transparent from now on (the GPU's copy was let go after 600 unused frames): say so - silent before, and the XP VM's
+            // map window went black after a while (user report, 2026-11-30).
+            std::fprintf(stderr, "[ui] image %s could not be decoded again (%d x %d, read %d x %d)\n", file.c_str(), int(width), int(height),
+                         int(w), int(h));
+            rgba.assign(size_t(width) * size_t(height) * 4, 0);
+        }
+    }
+    return rgba;
+}
+
 const UiCanvas::Image* UiCanvas::image(const std::string& name) {
     const std::string key = lower(name);
     auto it = images_.find(key);
     if (it != images_.end()) return it->second.get();
-    std::unique_ptr<Image> img;
-    tr::Bytes bytes;
-    if (assets_ && assets_->tryRead(name, bytes)) {
-        try {
-            tr::DdsHeader header;
-            const std::vector<tr::Rgba8> pixels = tr::decodeDds(bytes, header);
-            img = std::make_unique<Image>();
-            img->serial = nextSerial_++;
-            img->width = int32_t(header.width);
-            img->height = int32_t(header.height);
-            img->rgba.resize(pixels.size() * 4);
-            for (size_t k = 0; k < pixels.size(); ++k) {
-                img->rgba[k * 4 + 0] = pixels[k].red;
-                img->rgba[k * 4 + 1] = pixels[k].green;
-                img->rgba[k * 4 + 2] = pixels[k].blue;
-                img->rgba[k * 4 + 3] = pixels[k].alpha;
-            }
-        } catch (const std::exception&) {
-            img.reset();
-        }
+    std::unique_ptr<Image> img = std::make_unique<Image>();
+    if (decodeUiTexture(assets_, name, img->width, img->height, img->rgba)) {
+        img->serial = nextSerial_++;
+        img->file = name;
+        img->assets = assets_;
+    } else {
+        img.reset();
+        missingTextures_.insert(name);
     }
-    if (!img) missingTextures_.insert(name);
     return (images_[key] = std::move(img)).get();
 }
 
@@ -1015,20 +1201,20 @@ void UiCanvas::drawTexture(const tr::XmlNode& widget, const Rect& rect, const Re
             float t[4];
             if (animated) {
                 const float fw = float(img->width), fh = float(img->height);
-                sample(img->rgba, img->width, img->height, u - std::floor(u / fw) * fw, v - std::floor(v / fh) * fh, t);
+                sample(img->pixels(), img->width, img->height, u - std::floor(u / fw) * fw, v - std::floor(v / fh) * fh, t);
             } else {
-                sample(img->rgba, img->width, img->height, u, v, t);
+                sample(img->pixels(), img->width, img->height, u, v, t);
             }
             if (mask) {
                 float m[4];
-                sample(mask->rgba, mask->width, mask->height, dx / w * float(mask->width), dy / h * float(mask->height), m);
+                sample(mask->pixels(), mask->width, mask->height, dx / w * float(mask->width), dy / h * float(mask->height), m);
                 for (int c = 0; c < 4; ++c) t[c] *= m[c];
             }
             if (radarMask) {
                 const float mu = ((float(x) + 0.5f) / target.sx - radarX) / float(radarMask->width) + 0.5f;
                 const float mv = ((float(y) + 0.5f) / target.sy - radarY) / float(radarMask->height) + 0.5f;
                 float m[4];
-                sample(radarMask->rgba, radarMask->width, radarMask->height, std::clamp(mu, 0.0f, 1.0f) * float(radarMask->width),
+                sample(radarMask->pixels(), radarMask->width, radarMask->height, std::clamp(mu, 0.0f, 1.0f) * float(radarMask->width),
                        std::clamp(mv, 0.0f, 1.0f) * float(radarMask->height), m);
                 for (int c = 0; c < 4; ++c) t[c] *= m[c];
             }
@@ -1037,7 +1223,7 @@ void UiCanvas::drawTexture(const tr::XmlNode& widget, const Rect& rect, const Re
                 const float mu = (float(x) + 0.5f - options_.mouseX * target.sx) / size + 0.5f;
                 const float mv = (float(y) + 0.5f - options_.mouseY * target.sy) / size + 0.5f;
                 float m[4];
-                sample(mouseMask->rgba, mouseMask->width, mouseMask->height, std::clamp(mu, 0.0f, 1.0f) * float(mouseMask->width),
+                sample(mouseMask->pixels(), mouseMask->width, mouseMask->height, std::clamp(mu, 0.0f, 1.0f) * float(mouseMask->width),
                        std::clamp(mv, 0.0f, 1.0f) * float(mouseMask->height), m);
                 for (int c = 0; c < 3; ++c) t[c] *= m[c];
             }
@@ -1079,9 +1265,8 @@ std::string UiCanvas::text(const tr::XmlNode& widget) {
 
 // Text, as the game draws it (see "Fonts" above): glyph em = UiCanvas::fontEm (trunc(pointSize x scale), MulDiv x 96 / 72) (the integer point step:
 // Euro_9 14, A_Conduit_14 20, A_Conduit_16 24 pixels at 1920 x 1080 - measured on session image 270 and the fountain trace's final
-// frame); lines GDI tmHeight apart, the first baseline tmAscent - tmInternalLeading below the rect's top (the em box at the top),
-// vertAlign centre on the block's em height (fitted to the fountain trace's Quit dialog, FrontEnd/LogOutWindow). Alignment is in pixels
-// (within 1 - 2 pixels of the game there; its exact rule is not traced).
+// frame); lines tmHeight + tmExternalLeading apart, the first baseline tmAscent - tmInternalLeading below the pen (the em box at the
+// top); alignment in logical units as UIText's draw (0x008b2260) does it, see below (traced and matched to the retail login trace).
 void UiCanvas::drawText(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target) {
     const std::string s = text(widget);
     if (s.empty()) return;
@@ -1104,13 +1289,13 @@ void UiCanvas::drawText(const tr::XmlNode& widget, const Rect& rect, const Rect&
     const std::vector<uint32_t> cps = codepoints(s);
     auto setFont = [&](const tr::UiFont& f) {
         basePtr = &f.ranges.front();
-        baseFace = face(basePtr->face);
+        baseFace = face(fontFace(*basePtr, target.sy), basePtr->bold);
         baseEm = emOf(*basePtr);
         items.clear();
         if (!baseFace) return;
         for (uint32_t cp : cps) {
             const tr::UiFontRange* range = f.rangeFor(cp);
-            Face* rf = range ? face(range->face) : nullptr;
+            Face* rf = range ? face(fontFace(*range, target.sy), range->bold) : nullptr;
             if (!rf) { rf = baseFace; range = basePtr; }
             items.push_back(Item{cp, rf, emOf(*range), range->bold, range->shadow});
         }
@@ -1202,11 +1387,24 @@ void UiCanvas::drawText(const tr::XmlNode& widget, const Rect& rect, const Rect&
     const Target::Blend blend = in.effect == "truiadditivealpha.fx" ? Target::Blend::Additive : Target::Blend::Alpha;
     const std::string& horiz = in.horizAlign;
     const std::string& vert = in.vertAlign;
-    const int32_t lineHeight = baseFace->cellHeight(baseEm), leading = baseFace->internalLeading(baseEm);
+    const int32_t lineHeight = baseFace->lineSpacing(baseEm), leading = baseFace->internalLeading(baseEm);
     const int32_t blockHeight = int32_t(lines.size()) * lineHeight - leading;
-    int32_t y = px.y0;
-    if (vert == "center") y += (px.height() - blockHeight) / 2;
-    else if (vert == "bottom") y += px.height() - blockHeight;
+    // Alignment is worked out in LOGICAL units and the pen then rounded to pixels like any other position (UIText's draw, 0x008b2260:
+    // the text height _ftol(lines x line height x logical/screen) less the internal leading rounded, centred as _ftol(0.5 x rect
+    // height - 0.5 x text height + 0.5); a line's width _ftol(pixels x logical/screen), centred as _ftol(0.5 x (rect width - width)),
+    // right-aligned as rect width - width). Centring in pixels instead put centred text up to a pixel off (the login buttons' labels).
+    const float logicalX = 1.0f / target.sx, logicalY = 1.0f / target.sy;
+    const int32_t blockLogical = int32_t(float(int32_t(lines.size()) * lineHeight) * logicalY) - int32_t(std::lround(float(leading) * logicalY));
+    int32_t yLogical = rect.y0;
+    if (vert == "center") yLogical += int32_t(0.5f * float(rect.height()) - 0.5f * float(blockLogical) + 0.5f);
+    else if (vert == "bottom") yLogical += rect.height() - blockLogical;
+    int32_t y = target.pxY(yLogical);
+    // An edit box's text is not a UIText: EditBox's own draw (FUN_008cfb70) centres it in pixels, as before (matches the login boxes).
+    if (scrollTail_) {
+        // (tmHeight, not the line height: matches the login boxes' "test"; EditBox's own rule is not traced further.)
+        const int32_t editHeight = int32_t(lines.size()) * baseFace->cellHeight(baseEm) - leading;
+        y = vert == "center" ? px.y0 + (px.height() - editHeight + 1) / 2 : px.y0;
+    }
     const Rect area = intersect(px, target.pixels(clip));
     measuredEm_ = baseEm;
     measuredWidth_ = 0;
@@ -1222,7 +1420,7 @@ void UiCanvas::drawText(const tr::XmlNode& widget, const Rect& rect, const Rect&
                std::to_string(area.x0 - px.x0) + "," + std::to_string(area.y0 - px.y0) + "," + std::to_string(area.width()) + "x" +
                std::to_string(area.height()) + "|" + horiz + "|" + vert +
                "|" + std::to_string(wrap) + std::to_string(in.scaleToFit) + std::to_string(scrollTail_) + "|" +
-               std::to_string(baseEm);
+               std::to_string(baseEm) + (textCellAtTop_ ? "|r" : "");
         TextImage& cached = textImages_[key];
         cached.lastUsed = renderCount_;
         if (!cached.image) {
@@ -1240,10 +1438,34 @@ void UiCanvas::drawText(const tr::XmlNode& widget, const Rect& rect, const Rect&
         for (size_t i = line.first; i < line.second; ++i) lineWidth += advance(i);
         measuredWidth_ = std::max(measuredWidth_, lineWidth);
         if (measureOnly_ || (textImage && !fillTextImage)) continue;
-        int32_t x = px.x0;
-        if (horiz == "center") x += (px.width() - lineWidth) / 2;
-        else if (horiz == "right") x += px.width() - lineWidth;
-        const int32_t cellTop = y - leading;              // the glyph cell's top: the em box starts at the line's top
+        // The width the game centres by is FontUtil::GetTextSize's (0x008f9d70): the advances and kerning, less the first glyph's abcA,
+        // less the last glyph's abcC when negative, + 1 with a shadow or outline, then x logical/screen rounded UP.
+        int32_t measured = lineWidth;
+        if (line.first < line.second) {
+            const Item& first = items[line.first];
+            const Item& last = items[line.second - 1];
+            measured -= first.face->glyph(first.em, first.cp, first.bold, first.shadow).bearing;
+            const Face::Glyph& lg = last.face->glyph(last.em, last.cp, last.bold, last.shadow);
+            const int32_t lastC = lg.advance - lg.bearing - lg.blackBox;
+            if (lastC < 0) measured -= lastC;
+            if (last.shadow) measured += 1;
+        }
+        const int32_t widthLogical = int32_t(std::ceil(float(measured) * logicalX));
+        int32_t xLogical = rect.x0;
+        if (horiz == "center") xLogical += int32_t(0.5f * float(rect.width()) - 0.5f * float(widthLogical));
+        else if (horiz == "right") xLogical += rect.width() - widthLogical;
+        int32_t x = target.pxX(xLogical) + textShiftX_;
+        // A line's first glyph loses its left bearing: PalantirWindow::AddText (0x008f7ae0) places each glyph's cell from the pen and
+        // advances it by abcA + abcB + abcC, but while the pen is still 0.0 (the line's first glyph, not after a space) it takes abcA off
+        // both - the whole line moves left by that glyph's abcA. VERIFIED in the retail login trace (tabula_rasa.nov29.trace, vertex
+        // data at call 2033471 / 62647): "Remember Account" (Conduit 'R', abcA 1) and the legal text ((c), abcA 1) start 1 px left of
+        // their rectangles, "Account Name" ('A', abcA 0) on it, and every later glyph keeps its bearing.
+        if (line.first < line.second && items[line.first].cp != ' ' && items[line.first].cp != 9)
+            x -= items[line.first].face->glyph(items[line.first].em, items[line.first].cp, items[line.first].bold, items[line.first].shadow).bearing;
+        // The glyph cell's top: a Text's em box starts at the line's top (UIText's draw passes AddText its y less the internal leading);
+        // a RichText run's cell starts at its y (RichUIText::TextData::Render, 0x008e5c10, passes the line's y + its height less the run
+        // font's line height to Widget::AddText unchanged - the chat lines sat the internal leading too high).
+        const int32_t cellTop = textCellAtTop_ ? y : y - leading;
         for (size_t i = line.first; i < line.second; ++i) {
             const Face::Glyph& g = items[i].face->glyph(items[i].em, items[i].cp, items[i].bold, items[i].shadow);
             // Another range's face keeps the base line's baseline.
@@ -1320,7 +1542,7 @@ int32_t UiCanvas::glyphAdvance(const std::string& fontId, char16_t c, float sy) 
     const tr::UiFont* f = ui_ ? ui_->font(fontId) : nullptr;
     if (!f || f->ranges.empty()) return 0;
     const tr::UiFontRange* range = f->rangeFor(c);
-    Face* rf = range ? face(range->face) : nullptr;
+    Face* rf = range ? face(fontFace(*range, sy), range->bold) : nullptr;
     if (!rf) return 0;
     const int32_t em = UiCanvas::fontEm(range->pointSize, sy);
     return rf->glyph(em, c, range->bold, range->shadow).advance;
@@ -1349,8 +1571,8 @@ std::vector<std::pair<int, int>> UiCanvas::wrapLines(const std::string& fontId, 
                 range = &r;
                 break;
             }
-        Face* rf = range ? face(range->face) : nullptr;
-        if (range && !rf) rf = face(f->ranges.front().face);   // a face without a file here: the first one's (as drawing does)
+        Face* rf = range ? face(fontFace(*range, sy), range->bold) : nullptr;
+        if (range && !rf) rf = face(fontFace(f->ranges.front(), sy), f->ranges.front().bold);   // a face without a file here: the first one's (as drawing does)
         if (!rf) {
             ++i;
             continue;
@@ -1361,15 +1583,10 @@ std::vector<std::pair<int, int>> UiCanvas::wrapLines(const std::string& fontId, 
         // advance A + B + C, + 0x1c A, + 0x20 C, + 0x24 max(A, 0)): it fits when kern - C + line width + advance <= the width - the line up
         // to the end of the glyph's ink; kern + advance is added. (Read before 2026-11-07 as cell width and A, which wrapped titles retail
         // fits on one line: "Waypoint: Tampeii Settlement" in Euro_11_BS is 316 - 1 = 315 px wide, the map tooltip's title 315.)
-        const int b = g.width - (range->shadow ? 1 : 0), cc = g.advance - g.originX - b;
+        const int cc = g.advance - g.bearing - g.blackBox;
         const int cell = g.advance;
         const bool last = i + 1 >= n;
         const int kern = last ? 0 : rf->kern(em, c, text[size_t(i + 1)]);
-        // OPENRASA_WRAPLOG=1: each character's metrics as the wrap counts them (comparison with GDI's GetCharABCWidths).
-        static const bool wrapLog = std::getenv("OPENRASA_WRAPLOG") != nullptr;
-        if (wrapLog)
-            std::printf("[wrap] %s em %d U+%04X A %d B %d C %d adv %d kern %d line %d / %d\n", fontId.c_str(), em, unsigned(c), g.originX, b, cc,
-                        cell, kern, lineWidth, widthPixels);
         if (kern - cc + lineWidth + cell <= widthPixels) {
             if (i > 0 && !last && engine::ui::lineBreakBetween(c, text[size_t(i + 1)])) {
                 sinceBreak = 0;
@@ -1404,28 +1621,28 @@ engine::ui::RichMeasure UiCanvas::richMeasure(float sy) {
         return f && !f->ranges.empty() ? f : nullptr;
     };
     auto emOf = [sy](const tr::UiFontRange& r) { return UiCanvas::fontEm(r.pointSize, sy); };
-    m.advance = [this, fontOf, emOf](const std::string& id, char16_t c) -> int {
+    m.advance = [this, fontOf, emOf, sy](const std::string& id, char16_t c) -> int {
         const tr::UiFont* f = fontOf(id);
         if (!f) return 0;
         const tr::UiFontRange* range = f->rangeFor(c);
-        Face* rf = range ? face(range->face) : nullptr;
+        Face* rf = range ? face(fontFace(*range, sy), range->bold) : nullptr;
         if (!rf) {
             range = &f->ranges.front();
-            rf = face(range->face);
+            rf = face(fontFace(*range, sy), range->bold);
         }
         if (!rf) return 0;
         // The layout (FUN_008fc410) reads the glyph data's + 0x18 = the advance A + B + C (gfxFontImpl::AddGlyph's record: + 0x14 is the
         // cell width). OpenRasa 7ddead3 had read it as the cell width. Glyph metrics from FreeType (APPROXIMATE against GDI's).
         return rf->glyph(emOf(*range), c, range->bold, range->shadow).advance;
     };
-    // MultiFont + 0x10 (FUN_006b3f90: the largest tmHeight of its ranges' fonts) x UIManager + 0x90 (logical / screen), truncated.
+    // MultiFont + 0x10 (FUN_006b3f90: the largest + 0xa0 = tmHeight + tmExternalLeading of its ranges' fonts) x UIManager + 0x90 (logical / screen), truncated.
     const float logicalPerPixel = 1.0f / sy;
-    m.lineHeight = [this, fontOf, emOf, logicalPerPixel](const std::string& id) -> int {
+    m.lineHeight = [this, fontOf, emOf, logicalPerPixel, sy](const std::string& id) -> int {
         const tr::UiFont* f = fontOf(id);
         if (!f) return 0;
         int32_t tallest = 0;
         for (const tr::UiFontRange& r : f->ranges)
-            if (Face* rf = face(r.face)) tallest = std::max(tallest, rf->cellHeight(emOf(r)));
+            if (Face* rf = face(fontFace(r, sy), r.bold)) tallest = std::max(tallest, rf->lineSpacing(emOf(r)));
         return int(float(tallest) * logicalPerPixel);
     };
     m.namedColour = [this](const std::string& name, uint32_t& argb) -> bool {
@@ -1489,10 +1706,12 @@ void UiCanvas::drawRichText(const tr::XmlNode& widget, const Rect& rect, const R
         // The run's pixels: the widget's left + the run's x (pixels), its top + its y (logical, scaled).
         const Rect at{rect.x0, rect.y0 + place.yLogical, rect.x0 + 100000, rect.y0 + place.yLogical + 100000};
         textShiftX_ = px.x0 + place.xPixels - target.pixels(at).x0;
+        textCellAtTop_ = true;
         ++noCacheDepth_;   // a temporary node
         drawText(line, at, intersect(clip, rect), target);
         --noCacheDepth_;
         textShiftX_ = 0;
+        textCellAtTop_ = false;
         textOverrides_.erase(&line);
     }
     std::copy(savedContext, savedContext + 4, context_);
@@ -1693,6 +1912,7 @@ void UiCanvas::drawWidget(const tr::XmlNode& widget, std::vector<int32_t>& path,
     applyScroll(widget);
     const Placed placed = place(widget, parent);
     const Rect rect = placed.rect;
+    target.setWindow(placed);
     std::copy(parent.colour, parent.colour + 4, context_);
     parentRect_ = parent.rect;
     bool visual = false;
@@ -1771,7 +1991,10 @@ void UiCanvas::drawWidget(const tr::XmlNode& widget, std::vector<int32_t>& path,
         }
         path.pop_back();
     }
-    if (widget.tag == "EditBox" || widget.tag == "PasswordBox") drawEditText(widget, rect, childClip, target);
+    if (widget.tag == "EditBox" || widget.tag == "PasswordBox") {
+        target.setWindow(placed);   // the children drew in their own window's space
+        drawEditText(widget, rect, childClip, target);
+    }
 }
 
 bool UiCanvas::holdsEditBox(const tr::XmlNode& n) {
@@ -2054,7 +2277,7 @@ long UiCanvas::sampledAnimationTime(const std::string& name, bool bitmap, double
     return long(t);
 }
 
-std::vector<UiCanvas::DrawnWidget> UiCanvas::render(const std::vector<int32_t>& path, const Options& options, std::vector<uint8_t>& rgba) {
+const std::vector<UiCanvas::DrawnWidget>& UiCanvas::render(const std::vector<int32_t>& path, const Options& options, std::vector<uint8_t>& rgba) {
     detachedRoot_ = nullptr;
     drawn_.clear();
     editLayouts_.clear();

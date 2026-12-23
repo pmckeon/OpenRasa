@@ -61,7 +61,14 @@ else()
     # As the release's Makefile: -fno-strict-aliasing and wrapping signed arithmetic (intobject.c's overflow tests rely on it);
     # gnu89 for its K&R-era declarations (GCC 15 defaults to C23, where "()" means no arguments).
     target_compile_options(python24 PRIVATE -std=gnu89 -fno-strict-aliasing -fwrapv -w)
+    # Its headers declare inline helpers with 'register', which C++17 removed: GCC warns, Clang (macOS) stops - for the C++ code
+    # including them.
+    target_compile_options(python24 INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-Wno-register>)
     target_compile_definitions(python24 PRIVATE PREFIX="/usr/local" EXEC_PREFIX="/usr/local" VERSION="2.4" VPATH="" PYTHONPATH=":plat-linux2" PLATFORM="linux2")
     find_package(Threads REQUIRED)
     target_link_libraries(python24 PUBLIC Threads::Threads m util)
+    if (APPLE)
+        # _localemodule.c's getdefaultlocale asks CoreFoundation for the system encoding on Apple systems.
+        target_link_libraries(python24 PUBLIC "-framework CoreFoundation")
+    endif()
 endif()

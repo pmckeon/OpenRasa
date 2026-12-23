@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assetlibrary.h"
+#include "Gpu.h"
 #include "gamedata.h"
 #include "ui.h"
 #include "RichText.h"
@@ -44,6 +45,14 @@ public:
         if (size < 7) size = 7;
         return (size * 96 + 36) / 72;
     }
+    // The face a font range is drawn with: InitMultiFont (retail FUN_009013c0 at 0x009014c9, 2007 UIFont::InitMultiFont 0x00983970 -
+    // "Changed font %s - %dpt ... to Arial") swaps a range whose scaled size is 7 or less (trunc(pointSize x the y scale), clamped to
+    // 7) for Arial, keeping its style. At 1024 x 768 (y scale 0.8) every font of 9 points or less: the radar's Euro_9_BS location
+    // text, region name and Filter label are Arial Bold in retail (user's screenshots, 2026-11-24); at 1920 x 1080 those of 7 or less.
+    static const std::string& fontFace(const tr::UiFontRange& range, float scale) {
+        static const std::string arial = "Arial";
+        return int32_t(float(range.pointSize) * scale) <= 7 ? arial : range.face;
+    }
     struct Rect {
         int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         int32_t width() const { return x1 - x0; }
@@ -54,9 +63,19 @@ public:
     // for a GPU texture cache (text images are replaced when their text changes).
     struct Image {
         int32_t width = 0, height = 0;
-        std::vector<uint8_t> rgba;
+        // The pixels. An image decoded from a texture file lets them go once the GPU has its copy (dropPixels: a 2 GB XP process
+        // cannot keep ~30 MB of decoded UI textures it does not read) and decodes the file again when they are wanted (pixels()).
+        mutable std::vector<uint8_t> rgba;
         uint64_t serial = 0;
         mutable uint64_t lastUsed = 0;      // the last render that drew it (text images: kept while drawn - Options::quadCache replays)
+        std::string file;                   // the texture file it was decoded from ("" = made in memory: text, always kept)
+        const tr::AssetLibrary* assets = nullptr;
+        const std::vector<uint8_t>& pixels() const;
+        void dropPixels() const {
+            if (file.empty()) return;
+            rgba.clear();
+            rgba.shrink_to_fit();
+        }
     };
     // OpenRasa: what a draw is on the GPU (Options::quads) - one textured quad, as the CPU path would have composited it.
     struct Quad {
@@ -64,7 +83,7 @@ public:
         const Image* mask = nullptr;        // PalUIMultiTex* / TRUIRadarMask second map, over the widget
         const Image* mouseMask = nullptr;   // TRUIBackgroundMask: ui_mouse_mask.dds around the mouse (or the radar mask, below)
         bool radarMask = false;             // mouseMask is TRUIRadarMask's mask: all four channels multiplied
-        int blend = 0;                      // 0 SRCALPHA / INVSRCALPHA, 1 SRCALPHA / ONE, 2 ONE / ONE (output alpha 1)
+        int blend = 0;                      // 0 SRCALPHA / INVSRCALPHA, 1 SRCALPHA / ONE, 2 ONE / ONE (output alpha 1), 3 opaque (no blending)
         float colour[4] = {1, 1, 1, 1};
         Rect rect, clip;                    // pixels
         float region[4] = {0, 0, 1, 1};     // texture coordinates
@@ -74,7 +93,7 @@ public:
         float rotation[4] = {1, 0, 0.5f, 0.5f};   // cos, sin, anchor x, anchor y
         float mouseX = 0, mouseY = 0, mouseSize = 0;   // pixels
         const tr::XmlNode* scene = nullptr;   // a SceneView widget: its 3D view goes here (the engine renders it, see texture)
-        void* texture = nullptr;              // a GPU texture to draw instead of image (SDL_GPUTexture*: the SceneView's view)
+        void* texture = nullptr;              // a GPU texture to draw instead of image (gpu::Texture*: the SceneView's view)
         const tr::XmlNode* movie = nullptr;   // a Movie widget: its picture goes here (the engine fits rect into area, sets texture)
         Rect area;                            // a Movie's widget rectangle (pixels)
     };
@@ -179,18 +198,7 @@ public:
 
     // Draws the branch at path (the branch's root is drawn even when hidden; ancestors are laid out, not drawn) into rgba
     // (pixelWidth() x pixelHeight() x 4 bytes). Returns the widgets drawn (logical rectangles), in drawing order.
-    struct Options::QuadCache {
-        struct Entry {
-            std::vector<Quad> quads;
-            std::vector<DrawnWidget> drawn;
-            bool valid = false;
-            int cacheable = -1;        // -1 not yet known, 0 holds an edit box, 1 cacheable
-        };
-        std::unordered_map<const tr::XmlNode*, Entry> entries;
-        size_t minDepth = 2, maxDepth = 6;   // path lengths of the cached subtrees (nested: an outer miss still reuses inner hits)
-        size_t hits = 0, misses = 0;   // per render (diagnostics)
-    };
-    std::vector<DrawnWidget> render(const std::vector<int32_t>& path, const Options& options, std::vector<uint8_t>& rgba);
+    const std::vector<DrawnWidget>& render(const std::vector<int32_t>& path, const Options& options, std::vector<uint8_t>& rgba);
     // Definitions previews: draws `widget` - a node the caller built, not part of the export (a Text with a fontId, a copy of an
     // element that uses an animation, ...) - on its own in a pixelWidth x pixelHeight image at `scale` pixels per logical unit (the
     // game's screen scale: 1.125 on a 1080-line screen), laid out in that frame as a root widget. A Text widget shows sampleText
@@ -265,7 +273,8 @@ private:
     struct FontLibrary;
     struct Target;
     const Image* image(const std::string& name);
-    Face* face(const std::string& family);
+    Face* face(const std::string& family, bool bold = false);
+    std::unique_ptr<Face> loadFace(const std::string& family, bool bold);
     // A laid-out widget as its children see it (Widget layout FUN_0089d740): its logical rectangle, its size property (unscaled; the
     // anchor points use it), the animation scale it passes down (Widget slot 107) and the render context colour (WidgetComposite render
     // FUN_008aee70).
@@ -275,6 +284,11 @@ private:
         float sx = 1, sy = 1;
         uint8_t colour[4] = {255, 255, 255, 255};
         const tr::XmlNode* frame = nullptr;   // the widget is a Frame: its pieces are laid out from its size (framePiece)
+        int32_t windowX = 0, windowY = 0;     // logical origin of the nearest Window at or above it (Target::pixels rounds from it)
+        // The logical origins of the Windows enclosing that one, outermost first: a Window's pixel origin is its parent Window's plus
+        // its rounded offset from it (Window::Draw / Widget::UpdateScreenRect), so nested windows round step by step.
+        int32_t outerWindowX[4] = {}, outerWindowY[4] = {};
+        uint8_t outerWindows = 0;
     };
     Placed place(const tr::XmlNode& widget, const Placed& parent) const;
     Placed placedAt(const std::vector<int32_t>& path) const;   // the widget at path (the <Widgets> root for an empty path)
@@ -285,6 +299,7 @@ private:
     void drawText(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target);
     void drawRichText(const tr::XmlNode& widget, const Rect& rect, const Rect& clip, Target& target);
     int32_t textShiftX_ = 0;                // drawText: pixels added to the text's rectangle (RichText runs sit on pixels)
+    bool textCellAtTop_ = false;            // drawText: the glyph cell's top at the rectangle's top (a RichText run), not the em box
     void fillBackground(Target& target) const;                      // options_.background / backgroundRgba
     void finish(const Target& target, std::vector<uint8_t>& rgba) const;
     // Edit boxes (drawEditText): drawText measures without drawing (measureOnly_), keeps the end of a text too long for the box
@@ -396,4 +411,18 @@ private:
     bool fontFilesListed_ = false;
     std::vector<DrawnWidget> drawn_;
     std::set<std::string> missingTextures_, missingFonts_, missingTextIds_;
+};
+
+// Options::QuadCache (declared in Options), defined after the class: a qualified member name inside the class body is accepted by
+// GCC and MSVC, not by Clang (macOS).
+struct UiCanvas::Options::QuadCache {
+    struct Entry {
+        std::vector<Quad> quads;
+        std::vector<DrawnWidget> drawn;
+        bool valid = false;
+        int cacheable = -1;        // -1 not yet known, 0 holds an edit box, 1 cacheable
+    };
+    std::unordered_map<const tr::XmlNode*, Entry> entries;
+    size_t minDepth = 2, maxDepth = 6;   // path lengths of the cached subtrees (nested: an outer miss still reuses inner hits)
+    size_t hits = 0, misses = 0;   // per render (diagnostics)
 };

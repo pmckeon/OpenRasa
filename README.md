@@ -103,14 +103,33 @@ It checks the tools first and, when one is missing, prints the install command a
 `VCPKG_ROOT`, else a `vcpkg` on PATH, else clones vcpkg into `out/vcpkg`. It builds `out/build/release/OpenRasa`; `package` also makes
 `out/build/release/package/OpenRasa-<version>-linux-x86_64.tar.gz`.
 
+### macOS
+
+Apple silicon (arm64). Install Xcode's command line tools (`xcode-select --install`) and, from [Homebrew](https://brew.sh):
+
+```
+brew install cmake ninja pkg-config autoconf autoconf-archive automake libtool
+```
+
+Then run `./build.sh` or `./build.sh package` as on Linux. It builds `out/build/release/OpenRasa.app`; `package` also makes
+`out/build/release/package/OpenRasa-<version>-macos-arm64.tar.gz`. Not tested from the package yet.
+
 ## Running
 
-Unzip the release package (`OpenRasa-<version>-<platform>.zip` / `.tar.gz`) straight into the game folder (the one holding `tabula_rasa.cfg`). It adds `OpenRasa.exe` with its libraries, `OpenRasa-README.md`, `OpenRasa-LICENSE.txt` and `licenses/`; none of the game's own files are replaced.
+Unzip the release package (`OpenRasa-<version>-<platform>.zip` / `.tar.gz`) straight into the game folder (the one holding `tabula_rasa.cfg`). It adds `OpenRasa.exe` with its libraries, `OpenRasa-README.md`, `OpenRasa-LICENSE.txt` and `licenses/`; none of the game's own files are replaced. On macOS the package holds `OpenRasa.app` instead of `OpenRasa.exe`.
 
 Requirements: Windows 10 or later (64-bit) with a Vulkan driver and the Microsoft Visual C++ Redistributable for Visual Studio
 2015-2022 (x64), which most PCs already have - if OpenRasa reports a missing `VCRUNTIME140.dll` / `MSVCP140.dll`, install it from
 Microsoft (https://aka.ms/vs/17/release/vc_redist.x64.exe). Linux: a 64-bit distribution with a Vulkan driver, X11 or Wayland,
-PulseAudio / PipeWire or ALSA.
+PulseAudio / PipeWire or ALSA. Windows XP SP3 or later (32-bit): the `windows-xp-x86` package, which draws with Direct3D 9 like the
+original client (no ray tracing or other OpenRasa graphics extras). Like the original client it needs Microsoft's DirectX 9.0c
+runtime (`d3dx9_33.dll`), which the game's installer put on the PC; on a fresh Windows install, install the "DirectX End-User
+Runtimes (June 2010)" from Microsoft first - without it only the UI and the sky are drawn.
+
+macOS (Apple silicon): OpenRasa needs a Vulkan driver, which the package does not include - install the
+[LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#mac). The app is not signed by an identified developer, so macOS blocks it the
+first time: open it from Finder with right-click > Open (or allow it under System Settings > Privacy & Security), or run
+`xattr -dr com.apple.quarantine OpenRasa.app` in the game folder.
 
 Start `OpenRasa` from the game folder, put it beside the game's executable, or give the folder as its argument.
 
@@ -125,10 +144,55 @@ server skips the intro movies and logs in). For example: `OpenRasa "E:\Games\Tab
 
 Set these in `client.cfg` in the game folder, under `[Options]` (OpenRasa writes them back when it saves the options):
 
-- `Client.OpenRasa.BorderlessFullscreen = True` - fullscreen as a borderless window at the desktop resolution, so clicking another
+- `Client.Graphics.BorderlessFullscreen = True` - fullscreen as a borderless window at the desktop resolution, so clicking another
   monitor does not minimise the game. Default `False` (normal fullscreen).
-- `Client.Graphics.Reflections = True` - water reflects the world. The original client has this option but never draws reflections;
-  in OpenRasa it works when Refractions is on too. Default `False`; choosing a Video Quality preset turns it off.
+
+The settings below can also be changed in game with a chat command (typed in the chat box, with the leading `/`). The change applies
+at once, is saved to `client.cfg`, and the chat window confirms it. On / off commands switch when typed alone, or take `on` / `off`.
+Every one is off by default, so OpenRasa looks and runs like the original client until you turn it on.
+
+| Command | What it does | `client.cfg` key (default) |
+|---|---|---|
+| `/cl_reflections` | Water reflects the world. The original client has this option but never draws reflections; needs Refractions on. A Video Quality preset turns it off. | `Client.Graphics.Reflections` (`False`) |
+| `/cl_aniso [0-16]` | Anisotropic texture filtering: sharper ground and walls at shallow angles. `0` off, `2`, `4`, `8` or `16`; alone switches between off and 16. | `Client.Graphics.AnisotropicFiltering` (`0`) |
+| `/cl_bloom [on/off/0-400]` | A glow halo around bright lights and glowing surfaces, in percent of the normal strength. Needs Deferred Lighting. | `Client.Graphics.Bloom` (`0`) |
+| `/cl_hqterrain` | The game's high-quality terrain shading (normal maps, specular and glow on terrain). Needs Deferred Lighting. | `Client.Graphics.HighQualityTerrain` (`False`) |
+| `/cl_softparticles` | Smoke, fire and other particles fade where they meet the ground or walls instead of cutting a hard line. | `Client.Graphics.SoftParticles` (`False`) |
+| `/cl_fxaa` | FXAA edge smoothing in place of the game's own anti-aliasing. | `Client.Graphics.FXAA` (`False`) |
+| `/cl_pvs` | Uses the maps' visibility data to skip drawing what the camera cannot see (the original client never loads it). | `Client.Graphics.PVS` (`False`) |
+| `/cl_fps` | The Performance Tracker shows the true frame rate instead of the game's averaged figure (which cannot read above about 166). | `Client.Graphics.TrueFramerate` (`False`) |
+| `/cl_fpscap <10-1000>` | Caps the frame rate; `/cl_fpscap off` removes the cap. With a FreeSync / G-Sync monitor, set it a few frames below the monitor's refresh rate (e.g. 141 at 144 Hz) with VSync on. | `Client.Graphics.FrameRateCap` (`0` = no cap) |
+
+Ray tracing (Vulkan, on graphics cards and drivers with ray queries; not on macOS or the Windows XP build - the commands then say
+so). Experimental:
+
+| Command | What it does | `client.cfg` key (default) |
+|---|---|---|
+| `/rt` | All ray tracing features below on or off together (shadows, reflections, sky, glow, bounce). | the keys below |
+| `/rt low`, `/rt medium`, `/rt high` | Ray tracing quality; lower is faster. | `Client.Graphics.RayTracing.Quality` (`High`) |
+| `/rt_shadows` | Ray traced shadows in place of the shadow maps. | `Client.Graphics.RayTracing.Shadows` (`False`) |
+| `/rt_reflections` | Ray traced reflections on water, glass and shiny surfaces. | `Client.Graphics.RayTracing.Reflections` (`False`) |
+| `/rt_glossy` | With `/rt_reflections`: stronger reflections at grazing angles and blurred ones on rough surfaces; off keeps the game's own reflection strength. | `Client.Graphics.RayTracing.Glossy` (`True`) |
+| `/rt_sky` | Sky light dimmed near walls and under trees and roofs. | `Client.Graphics.RayTracing.Sky` (`False`) |
+| `/rt_glow` | Glowing surfaces, particles and projectiles light what is around them. | `Client.Graphics.RayTracing.Glow` (`False`) |
+| `/rt_bounce` | Light bounced back from lit surfaces onto their surroundings. | `Client.Graphics.RayTracing.Bounce` (`False`) |
+| `/rt_glowpower <0-1000>` | How strongly glowing surfaces light their surroundings with `/rt_glow`, in percent (100 = normal); alone it shows the current value. | `Client.Graphics.RayTracing.GlowPower` (`100`) |
+| `/rt_placed` | The maps' placed lights in the ray tracing; on at start (switch off to compare). | not saved |
+| `/rt_view` | A debug view of the ray traced lighting. | not saved |
+
+Debug views (not saved; each replaces the last, `/dl_showresult` returns to the normal picture). The original client's views work as
+in the original (`/dl_shownormals`, `/dl_showdepth`, `/dl_showdiffuse`, `/dl_showspecpower`, `/dl_showspecintensity`, `/dl_showglow`,
+`/dl_showedges`, `/dl_showdifflight`, `/dl_showspeclight`, `/dl_showlight`, `/dl_overdraw`, `/dl_overdrawexpert`, `/dl_complexity`,
+`/dl_hqt`; most need Deferred Lighting on). OpenRasa adds:
+
+| Command | What it shows |
+|---|---|
+| `/dl_showglowlight` | Only the light glowing surfaces cast with `/rt_glow`, on black. |
+| `/dl_showbouncelight` | Only the bounced light from `/rt_bounce`. |
+| `/dl_showbloom` | Only the light the bloom (`/cl_bloom`) adds. |
+| `/dl_showbloomsource` | What the bloom takes as its source. |
+| `/dl_showbloomkinds` | The bloom's sources colour-coded over a dim grey scene. |
+| `/dl_darkroom` | Every light off, so only glowing materials and their bloom show. |
 
 ## Differences from the original client
 
@@ -138,9 +202,12 @@ OpenRasa plays like the original client, with these deliberate fixes:
 - The camera zoom is remembered at logout; the original brought it back one logout late.
 - Changing the animation detail option takes effect at once; the original needed a restart.
 - With real-time quality scaling off, plants and grass are drawn at full density; the original stayed at half.
-- After loading into a map your character appears with the teleport arrival effect, which the original never showed.
+- Copy, cut, paste and select all (Ctrl + C / X / V / A) work in text boxes; the original ignored them.
+- Objects' looping sounds (ponds, machines) come from where the object is; the original played some from the object's corner.
+- After an alt-tab out of fullscreen the game keeps running; the original stopped until it had the focus again.
 - Any keyboard key, extra mouse buttons and the tilt wheel can be bound to actions.
 - The Performance Tracker's memory figure shows the memory OpenRasa actually uses.
+- The Performance Tracker can show the true frame rate (`/cl_fps`), and the frame rate can be capped (`/cl_fpscap`).
 
 ## Licence
 

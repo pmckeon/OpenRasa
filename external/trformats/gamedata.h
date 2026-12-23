@@ -275,6 +275,10 @@ public:
     std::string moduleSetName(int32_t moduleId);
     std::vector<ClientRecipe> clientRecipes();       // by template id
     std::vector<int32_t> contextIdsForMapTemplate(int32_t templateId);   // generated.client.gamecontext [3]
+    // The client's English name of each map folder: generated.client.gamecontext lookup[context][0] (the folder name, any case) ->
+    // english.gamecontextlanguage lookup[context] (e.g. adv_foreas_howlingmaw_deathburrow -> "Velon Hollow"); the lowest context id with
+    // a name wins. Keys lower-case.
+    std::map<std::string, std::string> mapDisplayNames();
     bool radarInfo(int32_t contextId, int32_t regionId, RadarInfo& info); // false if the context has no radar
 
     // Avatar swap sets (generated.client.equipmentdata). baseMeshId is the body's mesh string id
@@ -401,6 +405,34 @@ private:
     std::unordered_map<std::string, ModuleEntry> moduleEntries_;   // dotted name -> archive and entry
     std::unordered_map<std::string, py::Ref> cache_;
     std::mutex cacheMutex_;
+
+    // The three big tables the engine reads per class and per string (stringtable 14 MB, entityclass 15 MB, vizsetting 12 MB as
+    // evaluated objects; the client's scripts hold their own copies) are kept as compact arrays once read and their module objects
+    // let go: a 2 GB XP process has no room for the 40 MB.
+    struct CompactStrings {
+        std::vector<std::pair<int32_t, uint32_t>> index;      // (string id, offset into text), sorted by id
+        std::string text;                                       // the strings, each ended by a 0
+    };
+    struct CompactClass {
+        int32_t classId;
+        uint32_t name;          // offset into classNames_
+        int32_t meshId;         // -1: none
+    };
+    struct CompactViz {
+        int32_t classId;
+        int32_t cullingLayer;   // INT32_MIN: the row had none (the default 3 applies)
+        bool castsShadow;
+    };
+    const CompactStrings& compactStrings();
+    const std::vector<CompactClass>& compactClasses();
+    const std::vector<CompactViz>& compactViz();
+    void dropModule(const std::string& module);
+    std::mutex compactMutex_;
+    bool stringsBuilt_ = false, classesBuilt_ = false, vizBuilt_ = false;
+    CompactStrings strings_;
+    std::vector<CompactClass> classes_;
+    std::string classNames_;
+    std::vector<CompactViz> viz_;
 };
 
 }  // namespace tr

@@ -1,5 +1,9 @@
-# Builds the OpenRasa packages for Windows and Linux and, for a version tag, publishes them as a GitHub release.
-#   push a tag v<x.y.z>      builds both; the packages go into the release "OpenRasa <x.y.z>"
+# Builds the OpenRasa packages and, for a version tag, publishes them as a GitHub release:
+#   OpenRasa-<version>-windows-x64.zip      Windows 10 and later, Vulkan           build.cmd package
+#   OpenRasa-<version>-windows-xp-x86.zip   Windows XP SP3 and later, Direct3D 9  build.cmd xp package (MSVC v141, Windows SDK 10.0.17763)
+#   OpenRasa-<version>-linux-x86_64.tar.gz  glibc 2.35 and later, Vulkan           build.sh package
+#   OpenRasa-<version>-macos-arm64.tar.gz   Apple silicon, OpenRasa.app, Vulkan    build.sh package (needs a Vulkan driver: the LunarG SDK)
+#   push a tag v<x.y.z>      builds all four; the packages go into the release "OpenRasa <x.y.z>"
 #   Actions > Release > Run workflow     builds the packages only (download them from the run's artifacts)
 # The package version comes from git (cmake/PackageVersion.cmake), so the checkout carries the full history and tags.
 name: Release
@@ -26,9 +30,14 @@ jobs:
         include:
           - name: Windows
             os: windows-2022
+          - name: Windows XP
+            os: windows-2022
+            xp: true
           - name: Linux
             # The oldest supported runner: the binary needs the glibc it was built against or newer (22.04: glibc 2.35).
             os: ubuntu-22.04
+          - name: macOS
+            os: macos-15            # Apple silicon (arm64)
     env:
       VCPKG_ROOT: ${{ github.workspace }}/../vcpkg
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/../vcpkg-cache,readwrite
@@ -49,6 +58,39 @@ jobs:
             libwayland-dev wayland-protocols libegl1-mesa-dev libgl1-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev \
             libudev-dev libdbus-1-dev libibus-1.0-dev libvulkan-dev
 
+      - name: macOS build tools
+        if: runner.os == 'macOS'
+        run: brew install ninja pkg-config autoconf autoconf-archive automake libtool
+
+      # The XP toolchain (triplets/x86-windows-xp.cmake): MSVC v141 14.16 and the Windows 10 SDK 10.0.17763, added when the runner
+      # image lacks them - the toolset through the Visual Studio Installer, the SDK from Microsoft's installer (its signature and
+      # version checked first).
+      - name: XP toolchain
+        if: matrix.xp
+        shell: pwsh
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$installer\vswhere.exe" -latest -products * -property installationPath
+          if (-not (Test-Path "$vs\VC\Auxiliary\Build\14.16")) {
+            Write-Host "Adding MSVC v141 (14.16) to $vs"
+            $p = Start-Process -Wait -PassThru "$installer\vs_installer.exe" `
+                 -ArgumentList "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.VC.v141.x86.x64 --quiet --norestart --nocache"
+            if (-not (Test-Path "$vs\VC\Auxiliary\Build\14.16")) { throw "MSVC v141 was not installed (exit $($p.ExitCode))" }
+          }
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Lib\10.0.17763.0\ucrt"
+          if (-not (Test-Path $kits)) {
+            Write-Host "Installing the Windows 10 SDK 10.0.17763"
+            $setup = "$env:RUNNER_TEMP\winsdksetup.exe"
+            for ($i = 1; $i -le 5; $i++) {
+              try { Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkID=2033908" -OutFile $setup; break } catch { Start-Sleep 30 }
+            }
+            $sig = Get-AuthenticodeSignature $setup
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "winsdksetup.exe is not signed by Microsoft" }
+            if ((Get-Item $setup).VersionInfo.ProductVersion -notlike '10.1.17763.*') { throw "winsdksetup.exe is not the 10.0.17763 SDK" }
+            $p = Start-Process -Wait -PassThru $setup -ArgumentList "/features OptionId.DesktopCPPx86 OptionId.DesktopCPPx64 /quiet /norestart /ceip off"
+            if (-not (Test-Path $kits)) { throw "the SDK was not installed (exit $($p.ExitCode))" }
+          }
+
       - name: vcpkg
         shell: bash
         run: |
@@ -64,16 +106,21 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/../vcpkg-cache
-          key: vcpkg-${{ matrix.os }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
-          restore-keys: vcpkg-${{ matrix.os }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**') }}-
+          key: vcpkg-${{ matrix.name }}-${{ matrix.os }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
+          restore-keys: vcpkg-${{ matrix.name }}-${{ matrix.os }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**') }}-
 
       - name: Build (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !matrix.xp
         shell: cmd
         run: build.cmd package
 
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
+      - name: Build (Windows XP)
+        if: matrix.xp
+        shell: cmd
+        run: build.cmd xp package
+
+      - name: Build (Linux, macOS)
+        if: runner.os != 'Windows'
         run: ./build.sh package
 
       - name: Save built libraries
@@ -81,14 +128,14 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/../vcpkg-cache
-          key: vcpkg-${{ matrix.os }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
+          key: vcpkg-${{ matrix.name }}-${{ matrix.os }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json', 'triplets/**') }}-${{ github.run_id }}
 
       - uses: actions/upload-artifact@v7
         with:
           name: OpenRasa-${{ matrix.name }}
           path: |
-            out/build/release/package/*.zip
-            out/build/release/package/*.tar.gz
+            out/build/release*/package/*.zip
+            out/build/release*/package/*.tar.gz
           if-no-files-found: error
 
   release:

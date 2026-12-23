@@ -1,5 +1,6 @@
 // Player.cpp - see Player.h.
 #include "Player.h"
+#include "DevEnv.h"
 #include "Engine.h"
 
 #include "BoostEnum.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +31,14 @@
 #include <string>
 
 namespace engine::player {
+namespace {
+// OPENRASA_PICKLOG, read once (the reticle pick runs every frame).
+bool pickLogOn() {
+    static const bool on = devEnv("OPENRASA_PICKLOG") != nullptr;
+    return on;
+}
+}  // namespace
+
 namespace {
 
 constexpr float kPi = 3.14159265f;
@@ -42,7 +52,9 @@ constexpr float kStepHeight = 0.5f;         // EntityBodyBase + 0x64 (the constr
 float kSlope = 0.5f;
 constexpr float kJumpSpeed = 24 * 0.25f;    // the movement controller's + 0xf byte (0x18) x 0.25 (0x00c2b620) m/s, FUN_00518ba0
 constexpr float kFallingAfter = 0.7f;       // OnStartFalling this long past the apex / leaving the ground (0x00c2b898), FUN_00518d20
-constexpr float kFovY = 36.0f * kPi / 180.0f;                          // the traces' gViewProjection at 1920 x 1080
+// The main view's field of view across the screen's LONGER side (gfxView FUN_005e7360): 60 degrees - the traces' gViewProjection
+// at 1920 x 1080 gives 60 x 36 (tabula_rasa.13.trace).
+constexpr float kFovY = 60.0f * kPi / 180.0f;
 constexpr float kLookRadians = 0.00157079636f;                         // UserControllerStateNormal + 0x38 / + 0x3c (0x00c2b798)
 constexpr int kKeyLookUnits = 20;                                      // UserController::Update FUN_004f4f90: +-20 a frame
 
@@ -50,13 +62,18 @@ struct CameraProfile;
 struct State {
     PyObject* controller = nullptr;      // the UserController object (one; GetUserController returns it while there is a body)
     uint64_t entity = 0;                 // CreateUserController .. DestroyUserController
+    // The user's ClientMovingEntityController (FUN_0051c700) as FUN_0051cf40 keeps it: + 0x5a the body's static cell was loaded at the
+    // last update (0 from the constructor), + 0x38 the current state - 0 none (the constructor's), 1 LocalControlState (+ 0x78), 2
+    // OutOfActionState (+ 0x310). Reset when the controlled body changes (a new body, a new controller).
+    uint64_t controllerEntity = 0;
+    bool controllerCellLoaded = false;
+    int controllerState = 0;
     float targetLazyTime = 0;            // UserController + 0x8c (m_TargetLazyTime): Client.Developer.TargetTweaks.LazyTime; no reader found
     uint64_t manifestation = 0;          // SetCurrentManifestationId
     int direction = 0, rate = 0;         // Move(direction, rate)
     bool lockFacing = false, cameraRelative = true, mouseLook = false;
     bool turnLeft = false, turnRight = false, lookUp = false, lookDown = false;
     float cameraYaw = 0;                 // scene ViewCamera yaw
-    bool bodyHeld = false;               // setBodyHeld: the body hidden by the arrival hold - no voluntary movement
     float pitch = 0;                     // the camera's pitch as the exe keeps it: positive looks down (pitchMin .. pitchMax)
     float zoom = 1.0f;                   // the profile value 0 .. 1 (CameraControllerAction + 0x64; the constructor's 1.0 = farthest)
     // Camera profiles (UserControllerStateNormal: + 0x68 the profile's name, + 0x4c the zoom override, + 0x4a zoomed) and what the
@@ -923,16 +940,16 @@ PyObject* ucFindDirectTarget(PyObject*, PyObject*) {
     uint64_t hit = 0;
     const uint64_t pickStart = SDL_GetPerformanceCounter();
     const bool picked = world::pickBodies(origin, direction, length, pickFilter(s, s.eye), t, hit);
-    if (std::getenv("OPENRASA_PICKLOG"))
+    if (pickLogOn())
         std::printf("[pick] direct pick %.3f ms\n", double(SDL_GetPerformanceCounter() - pickStart) * 1000.0 / double(SDL_GetPerformanceFrequency()));
     if (!picked) return none();
     std::array<float, 3> p;
     bool pickable = false, targetable = false;
     if (!entityBodyPickFlags(hit, p, pickable, targetable) || !targetable) {
-        if (std::getenv("OPENRASA_PICKLOG")) std::printf("[pick] direct target: body %llu at t %.3f not targetable\n", (unsigned long long)hit, t);
+        if (pickLogOn()) std::printf("[pick] direct target: body %llu at t %.3f not targetable\n", (unsigned long long)hit, t);
         return none();
     }
-    if (std::getenv("OPENRASA_PICKLOG")) std::printf("[pick] direct target: entity %llu at t %.3f\n", (unsigned long long)hit, t);
+    if (pickLogOn()) std::printf("[pick] direct target: entity %llu at t %.3f\n", (unsigned long long)hit, t);
     return PyLong_FromUnsignedLongLong(hit);
 }
 // GetSplatLocation(length) (FUN_004f72c0 -> FUN_004f74b0 -> World FUN_00544650): the reticle's ray, `length` long (0: 100); its end, or the
@@ -959,7 +976,7 @@ PyObject* ucGetSplatLocation(PyObject*, PyObject* args) {
         end[1] = origin[1] + direction[1] * t;
         end[2] = origin[2] + direction[2] * t;
     }
-    if (std::getenv("OPENRASA_PICKLOG"))
+    if (pickLogOn())
         std::printf("[pick] splat reticle %d %d ray (%.3f %.3f %.3f) -> (%.4f %.4f %.4f) body %llu at (%.3f %.3f %.3f)\n", s.reticleX, s.reticleY,
                     origin[0], origin[1], origin[2], direction[0], direction[1], direction[2], (unsigned long long)hit, end[0], end[1], end[2]);
     return Py_BuildValue(const_cast<char*>("(fff)"), end[0], end[1], end[2]);
@@ -1560,7 +1577,7 @@ PyObject* ucSyncBoneTrackerToCamera(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "i", &id)) return nullptr;
     const State& s = st();
     if (modes().mode != 0) return none();   // only in UserMode Normal (0x004f5870)
-    if (std::getenv("OPENRASA_BONETRACKLOG")) std::printf("[bonetracker] SyncBoneTrackerToCamera %d entity %llu\n", id, (unsigned long long)s.entity);
+    if (devEnv("OPENRASA_BONETRACKLOG")) std::printf("[bonetracker] SyncBoneTrackerToCamera %d entity %llu\n", id, (unsigned long long)s.entity);
     entityBodySyncBoneTrackerToFacing(s.entity, id, normalizedAngle(s.cameraYaw + kPi), normalizedAngle(s.pitch));
     return none();
 }
@@ -1623,7 +1640,6 @@ void movementJump(uint64_t id) {
     float yaw = 0;
     if (!s.entity || id != s.entity || !entityBodyPlace(s.entity, p, yaw)) return;   // another body: not LocalControlState
     if (s.slide || s.inAir || s.landingSend) return;
-    if (s.bodyHeld) return;   // OpenRasa: not while the body is held hidden (setBodyHeld)
     if (movementBlocked()) return;   // Jump (0x0051d080) does nothing while the controller's + 0x20 is set
     s.jumpWanted = true;
     s.jumpSend = true;
@@ -1829,7 +1845,6 @@ void setSender(std::function<void(const std::vector<uint8_t>&)> send) { st().sen
 void setMethodCaller(std::function<void(uint64_t, const char*, PyObject*)> call) { st().call = std::move(call); }
 void testSetCameraYaw(float yaw) { st().cameraYaw = yaw; }
 void testSetCameraPitch(float pitch) { st().pitch = std::clamp(pitch, st().pitchMin, st().pitchMax); }
-void setBodyHeld(bool held) { st().bodyHeld = held; }
 void setOptionReader(std::function<std::string(const char*)> read) { st().option = std::move(read); }
 void setMaxAngleToClimb(float degrees) { kSlope = float(std::cos(double((degrees / 180.0f) * 3.1415927f))); }
 void setOptionWriter(std::function<void(const char*, const std::string&)> write) { st().setOption = std::move(write); }
@@ -1874,8 +1889,6 @@ void surfaceChanged(uint64_t entity, uint64_t surface) {
     const int oldType = heldRef.id ? heldRef.type : 0, newType = surface ? entityBodySurfaceType(surface) : 0;
     heldRef.id = surface;
     heldRef.type = newType;
-    static const bool log = [] { const char* e = std::getenv("OPENRASA_SURFACELOG"); return e && *e && *e != '0'; }();
-    if (log) std::printf("[surface] entity %llu: surface %llu (type %d) -> %llu (type %d)\n", (unsigned long long)entity, (unsigned long long)previous, oldType, (unsigned long long)surface, newType);
     if (oldType == newType) return;
     if (newType == 4) { if (st().call) st().call(entity, "OnStartSwimming", PyTuple_New(0)); }
     if (oldType == 4) { if (st().call) st().call(entity, "OnStopSwimming", PyTuple_New(0)); }
@@ -1990,7 +2003,7 @@ bool controllerStep(State& s, float dt, float speed, std::array<float, 3>& p, fl
     if (!w.isFree(pos, r, h)) {
         std::array<float, 3> back;
         if (restorePosition(s, w, p, r, h, back)) {
-            static const bool rlog = [] { const char* e = std::getenv("OPENRASA_MOVELOG"); return e && *e && *e != '0'; }();
+            static const bool rlog = [] { const char* e = devEnv("OPENRASA_MOVELOG"); return e && *e && *e != '0'; }();
             if (rlog) std::printf("[move] not free at (%.3f %.3f %.3f): back to (%.3f %.3f %.3f)\n", pos.x, pos.y, pos.z, back[0], back[1], back[2]);
             p = back;
             setEntityBodyPlace(s.entity, p, yaw);
@@ -2086,7 +2099,7 @@ bool controllerStep(State& s, float dt, float speed, std::array<float, 3>& p, fl
         keepPosition(s, p);
     } else {
         s.moved = false;
-        static const bool flog = [] { const char* e = std::getenv("OPENRASA_MOVELOG"); return e && *e && *e != '0'; }();
+        static const bool flog = [] { const char* e = devEnv("OPENRASA_MOVELOG"); return e && *e && *e != '0'; }();
         if (flog) {
             int counter = 0;
             V3 n{0, 1, 0};
@@ -2103,7 +2116,7 @@ bool controllerStep(State& s, float dt, float speed, std::array<float, 3>& p, fl
     if (!slide && 0.0f > -fall * dt) setAir(s, !onGround, now);
     s.slide = slide;
     // OPENRASA_MOVELOG=1 (test runs): the step's result each frame it moves or is in the air.
-    static const bool log = [] { const char* e = std::getenv("OPENRASA_MOVELOG"); return e && *e && *e != '0'; }();
+    static const bool log = [] { const char* e = devEnv("OPENRASA_MOVELOG"); return e && *e && *e != '0'; }();
     if (log && (s.moved || s.inAir || !ok))
         std::printf("[move] t %llu yaw %.3f (%.3f %.3f %.3f) ok %d ground %d (%.3f) slide %d air %d fall %.2f surfaces %zu dist %.3f turns %d\n", (unsigned long long)SDL_GetTicks(), yaw, p[0], p[1], p[2], int(ok),
                     int(onGround), groundY, int(slide), int(s.inAir), fall, w.surfaceCount(), dist, turns);
@@ -2127,7 +2140,6 @@ bool controllerStep(State& s, float dt, float speed, std::array<float, 3>& p, fl
 //    the reach max(t - 0.2, 0);
 //  - target (+ 0x3c) = reach - distance; when the centre ray's result - distance is below the offset (+ 0x38) the offset jumps to it.
 void cameraCollision(State& s, const float pivot[3], const std::array<float, 3>& f, float distance) {
-    const uint64_t started = SDL_GetPerformanceCounter();
     const std::function<bool(uint64_t)> blocks = [](uint64_t id) { return entityBodyCollidesWithCamera(id); };
     // One ray (FUN_007e2490 / the inline centre test): its length after the terrain and the bodies.
     auto cast = [&](const float d[3], float length) {
@@ -2139,10 +2151,6 @@ void cameraCollision(State& s, const float pivot[3], const std::array<float, 3>&
         float t = 0;
         uint64_t hit = 0;
         if (world::pickBodies(pivot, d, length, blocks, t, hit)) length = t;
-        static const bool log = [] { const char* e = std::getenv("OPENRASA_CAMLOG"); return e && *e && *e > '1'; }();
-        if (log)
-            std::printf("[camera] ray (%.2f %.2f %.2f) from (%.2f %.2f %.2f): %.2f, body %llu\n", d[0], d[1], d[2], pivot[0], pivot[1], pivot[2], length,
-                        (unsigned long long)hit);
         return length;
     };
     const float back[3] = {-f[0], -f[1], -f[2]};
@@ -2167,11 +2175,6 @@ void cameraCollision(State& s, const float pivot[3], const std::array<float, 3>&
     }
     s.collisionTarget = reach - distance;
     if (centreResult - distance < s.collision) s.collision = centreResult - distance;
-    // OPENRASA_CAMLOG=1 (test runs): the rays' result and their time each frame (2: every ray).
-    static const bool log = [] { const char* e = std::getenv("OPENRASA_CAMLOG"); return e && *e && *e != '0'; }();
-    if (log)
-        std::printf("[camera] t %llu distance %.2f centre %.2f reach %.2f offset %.2f, %.3f ms\n", (unsigned long long)SDL_GetTicks(), distance, centre,
-                    reach, s.collision, double(SDL_GetPerformanceCounter() - started) * 1000.0 / double(SDL_GetPerformanceFrequency()));
 }
 
 // The camera (CameraControllerAction FUN_0056da80, once a frame): the profile's keys at the zoom value give the pivot offset and the
@@ -2630,7 +2633,7 @@ void remoteStartLeg(uint64_t id, Remote& r, const RemoteMove& m, uint32_t now, f
     facePitch = r.legPitch;
     setEntityBodyMoveSpeed(id, r.legSpeed);
     // OPENRASA_REMOTELOG=1 (test runs): each leg as it starts.
-    static const bool log = [] { const char* e = std::getenv("OPENRASA_REMOTELOG"); return e && *e && *e != '0'; }();
+    static const bool log = [] { const char* e = devEnv("OPENRASA_REMOTELOG"); return e && *e && *e != '0'; }();
     if (log)
         std::printf("[remote] %llu leg (%.2f %.2f %.2f) -> (%.2f %.2f %.2f) sent y %.2f d %.2f v %.2f T %.3f lag %d period %d dir %d yaw %.2f\n",
                     (unsigned long long)id, r.start[0], r.start[1], r.start[2], r.target[0], r.target[1], r.target[2], sentY, r.distance,
@@ -2786,15 +2789,6 @@ bool specialStep(uint64_t id, SpecialMove& sm, float dt, const collision::World*
     if (!sm.entered) {
         sm.entered = true;
         specialEnter(id, sm, world);
-    }
-    // OPENRASA_SPECIALLOG=1 (test runs): each frame of a knockback / rush / slide.
-    static const bool log = [] { const char* e = std::getenv("OPENRASA_SPECIALLOG"); return e && *e && *e != '0'; }();
-    if (log) {
-        std::array<float, 3> at;
-        float atYaw = 0;
-        entityBodyPlace(id, at, atYaw);
-        std::printf("[special] %llu kind %d phase %d t %.3f at (%.2f %.2f %.2f) yaw %.2f -> (%.2f %.2f %.2f)\n", (unsigned long long)id, sm.kind,
-                    sm.phase, sm.elapsed, at[0], at[1], at[2], atYaw, sm.dest[0], sm.dest[1], sm.dest[2]);
     }
     dt = std::min(dt, 0.25f);
     std::array<float, 3> p;
@@ -3118,7 +3112,7 @@ void updateRemote(float dt, const collision::World* world) {
     auto& all = remotes();
     // OPENRASA_SPECIALTEST=<3|4|5>,<metres>[,player] (test runs): once, 600 frames after server-driven bodies appear, a knockback / rush /
     // slide of that many metres east for the nearest one (or the player), as a MoveObject of that type would give it (speed 6 m/s).
-    static const char* specialTest = std::getenv("OPENRASA_SPECIALTEST");
+    static const char* specialTest = devEnv("OPENRASA_SPECIALTEST");
     static int specialTestFrames = 0;
     if (specialTest && *specialTest && !all.empty() && ++specialTestFrames == 600) {
         int type = 3;
@@ -3288,7 +3282,7 @@ void update(float dt, const collision::World* world) {
     // The movement block (the controller's + 0x20): the step has no speed except in the air (FUN_00517f00), Moves carry 0
     // (FUN_00518ef0), TransitionMovement reports standing (FUN_0051d290), the turn waits (FUN_00518a00).
     const bool blocked = movementBlocked();
-    const float speed = s.rate > 0 && !s.bodyHeld ? entityBodyMoveRate(s.entity, s.rate) : 0.0f;   // OpenRasa: held -> no movement
+    const float speed = s.rate > 0 ? entityBodyMoveRate(s.entity, s.rate) : 0.0f;
     const float moveSpeed = blocked ? 0.0f : speed;
     const float stepSpeed = blocked && !s.inAir ? 0.0f : speed;
     const auto special = specials().find(s.entity);
@@ -3312,33 +3306,65 @@ void update(float dt, const collision::World* world) {
         // CameraCut's update (slot 1): while its script is finished, OnCameraScriptFinished() is scheduled on client entity 6.
         if (m.mode == 2 && m.cut.finished && s.call) s.call(6, "OnCameraScriptFinished", PyTuple_New(0));
     };
+    // LocalControlState slot 2 (FUN_00517e30): the body on the ground below it (FUN_0051d490, flag 0; the user's own body: the height
+    // found + 0.01 (0x00c2b5f8), which also goes to the controller's + 0x360), then the free test with the body's shape (FUN_00922d80);
+    // when it is not free the body goes to a kept good position (FUN_005191f0, as the step's restore).
+    auto enterLocalState = [&] {
+        std::array<float, 3> q;
+        float qYaw = 0, y = 0;
+        if (!entityBodyPlace(s.entity, q, qYaw)) return;
+        if (remoteGround(s.entity, q, false, world, y, nullptr, true)) {
+            q[1] = y;
+            setEntityBodyPlace(s.entity, q, qYaw);
+            setEntityBodyGround(s.entity, y);
+        }
+        float r = 1.0f, h = 0.0f;
+        entityBodyCollisionShape(s.entity, r, h);
+        static const collision::World none;
+        const collision::World& cw = world ? *world : none;
+        if (!cw.isFree(V3{q[0], q[1], q[2]}, r, h)) {
+            std::array<float, 3> good;
+            if (restorePosition(s, cw, q, r, h, good)) setEntityBodyPlace(s.entity, good, qYaw);
+        }
+    };
     if (special != specials().end()) {
         // A knockback / rush / slide state runs instead of the local state's step.
         const bool running = specialStep(s.entity, special->second, dt, world);
         if (!running) {
             specials().erase(special);
-            // LocalControlState slot 2 (FUN_00517e30): the body on the ground below it (FUN_0051d490, flag 0; the height also goes to the
-            // controller's + 0x360), then the free test with the body's shape (FUN_00922d80); when it is not free the body goes to a kept good
-            // position (FUN_005191f0, as the step's restore).
-            std::array<float, 3> q;
-            float qYaw = 0, y = 0;
-            if (entityBodyPlace(s.entity, q, qYaw)) {
-                if (remoteGround(s.entity, q, false, world, y, nullptr)) {
-                    q[1] = y;
-                    setEntityBodyPlace(s.entity, q, qYaw);
-                    setEntityBodyGround(s.entity, y);
-                }
-                float r = 1.0f, h = 0.0f;
-                entityBodyCollisionShape(s.entity, r, h);
-                static const collision::World none;
-                const collision::World& cw = world ? *world : none;
-                if (!cw.isFree(V3{q[0], q[1], q[2]}, r, h)) {
-                    std::array<float, 3> good;
-                    if (restorePosition(s, cw, q, r, h, good)) setEntityBodyPlace(s.entity, good, qYaw);
+            enterLocalState();
+            s.controllerState = 1;
+        }
+        entityBodyPlace(s.entity, p, yaw);
+        finishCamera();
+        return;
+    }
+    // The controllers' update (FUN_0051cf40, from FUN_0052da60): the static grid cell at the body's position (FUN_00522e50 ->
+    // FUN_00522350) loaded or not into + 0x5a; on a change (with a state) or with no state yet the state becomes LocalControlState when
+    // loaded (the user's body; + 0x58 set), else OutOfActionState - the old state's slot 3, then the new one's slot 2 (entry). So on a map
+    // load the player is put on the ground below it (+ 0.01) once its cell has loaded. OutOfActionState's update (FUN_0051c550) only
+    // applies the moves the server queued (the user's own: setEntityBodyPlace in moveObject) - no step, no fall.
+    if (s.controllerEntity != s.entity) {
+        s.controllerEntity = s.entity;
+        s.controllerCellLoaded = false;
+        s.controllerState = 0;
+    }
+    {
+        const bool loaded = world::staticCellLoaded(p[0], p[2]);
+        const bool changed = loaded != s.controllerCellLoaded;
+        s.controllerCellLoaded = loaded;
+        if (changed || s.controllerState == 0) {
+            const int next = loaded ? 1 : 2;
+            if (next != s.controllerState) {
+                s.controllerState = next;
+                if (next == 1) {
+                    enterLocalState();
+                    entityBodyPlace(s.entity, p, yaw);
                 }
             }
         }
-        entityBodyPlace(s.entity, p, yaw);
+    }
+    if (s.controllerState == 2) {
         finishCamera();
         return;
     }
@@ -3420,7 +3446,6 @@ void packageCameraShake(const float at[3], float nearDist, float nearMag, float 
     if (!(d < farDist)) return;
     const float magnitude = nearDist < d ? (d - nearDist) * ((farMag - nearMag) / (farDist - nearDist)) + nearMag : nearMag;
     if (!(magnitude > 0.0f)) return;
-    if (std::getenv("OPENRASA_SHAKELOG")) std::fprintf(stderr, "[shake] d %.2f -> %.3f\n", d, magnitude);
     if (modes().mode == 0 && s.cameraShake) s.shakeLeft = s.shakeStrength = magnitude;   // ShakeCamera: Normal mode's slot 18
 }
 

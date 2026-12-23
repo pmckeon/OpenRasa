@@ -116,7 +116,7 @@ struct PlacedLight {
     // no point light although their pass allows one - so mode-1 lights do not light forward pieces. The modes are the 2007 PDB's
     // TRasa::Light::RenderMode: 0 kRenderMode_Legacy (forward / fallback only), 1 kRenderMode_Deferred, 2 kRenderMode_All, 3 None
     // (LightMaster::SubmitToDisplayList takes a light in a deferred frame only at 1 / 2). Which forward pieces a mode 0 / 2 light
-    // reaches: TRasa::LightTriage (CLAUDE.md "Light Priority") - NOT reproduced (every one in range does).
+    // reaches: TRasa::LightTriage (traced 2026-11-04) - point lights only, at most 3 a body by Priority then distance.
     uint32_t renderMode = 1;
     // Priority (TRasa::Light m_priority, the constructor's 1.0): orders only the forward triage (LightTriage::AddLegacyLight /
     // LegacyDataCmp: higher first, then nearer). Map points: 1.0 x 4,496, 0.5 x 106, 2.0 x 60.

@@ -126,6 +126,11 @@ public:
     void removeEntity(uint64_t entity);     // RemoveWalkableSurfaces: the partition's remove (FUN_0094e820)
     void clear();                           // ClearWalkableSurfaces
     size_t surfaceCount() const { return surfaces_.size(); }
+    // The reticle / camera picks' walkable-surface test (the gfxBody pick callback 0x00815d50 -> FUN_00922c60): the entity's FIRST walkable
+    // surface (WalkableSurfaceManager::GetFirstWalkableSurfaceFromEntity, 0x00925ae0 - taken as the first registered) against the ray
+    // start + dir s, 0 < s <= length (FUN_0094de70); `fraction` = the hit's distance / length. -1: the entity has no registered surface,
+    // 0: missed, 1: hit.
+    int firstSurfaceRay(uint64_t entity, const V3& start, const V3& dir, float length, float& fraction) const;
 
     // ---- walkable-surface manager slots ----
     bool terrainHeight(float x, float z, float& y) const;                       // slot 8 FUN_00566680 (y = -FLT_MAX in a hole)
@@ -148,6 +153,8 @@ public:
     void addBody(Body body);
     void removeBody(uint64_t entity);
     bool hasBody(uint64_t entity) const;
+    // The held body of that entity (to update in place), null when none.
+    Body* findBody(uint64_t entity);
     void clearBodies();
     // The NoBlockCollision flag (body + 0x2c bit 0x2000) the sphere drop reads at query time.
     void setBodyFlagReader(bool (*noBlock)(uint64_t entity)) { noBlock_ = noBlock; }

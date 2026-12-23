@@ -1,6 +1,7 @@
 // FontMetrics.cpp - see FontMetrics.h.
 #include "FontMetrics.h"
 
+#include "UiCanvas.h"
 #include "UiManager.h"
 #include "UiRender.h"
 
@@ -132,8 +133,9 @@ TextSize measureText(const std::string& fontId, const std::u16string& text, int 
         for (size_t i = a; i < b; ++i) {
             // A character of another range (e.g. CJK in MS UI Gothic, the export's 592+ ranges): measured in that range's face by the
             // canvas (system fonts included).
+            // So is every character of a range the game swaps for Arial at this screen size (UiCanvas::fontFace).
             const tr::UiFontRange* r = font->rangeFor(text[i]);
-            if (r && r != &range && r->face != range.face) {
+            if (r && ((r != &range && r->face != range.face) || &UiCanvas::fontFace(*r, uiScaleY()) != &r->face)) {
                 other += glyphAdvanceLogical(fontId, text[i]);
                 continue;
             }

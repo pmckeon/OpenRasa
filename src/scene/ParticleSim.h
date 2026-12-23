@@ -94,6 +94,10 @@ private:
     float random();
     float gaussian();
     tr::ParticleValue evaluate(const tr::ParticleGenerator& g, float t);
+    // The engine's generator Reset (run when each generator is unserialized, children first): see ParticleSim.cpp.
+    void loadReset(const tr::ParticleGenerator& g);
+    void loadReset(const tr::ParticleOperator& op);
+    void resetGenerator(const tr::ParticleGenerator& g);
     void apply(const tr::ParticleOperator& op, size_t group, float dt);
     void emit(const tr::ParticleOperator& op, size_t group, float dt);
     void emitFromParticles(const tr::ParticleOperator& op, size_t group, float dt);

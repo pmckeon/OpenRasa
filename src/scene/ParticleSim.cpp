@@ -206,6 +206,58 @@ ParticleInstance::ParticleInstance(const tr::ParticleSystem& system, const Mat4&
         particles_[g].reserve(std::min<uint32_t>(system.groups[g].maxParticles, 4096));
         duration_ = std::max(duration_, operatorDuration(system.groups[g].op));
     }
+    for (const tr::ParticleGroup& group : system.groups) loadReset(group.op);
+}
+
+// Every generator's Unserialize ends with its Reset (pfxLinearBlendGenerator::Unserialize 2007 0x006a1d80), children being
+// unserialized - and so reset - before their parent. The resets that change state (2007 PDB): pfxSequenceGenerator::Reset (index 0,
+// children reset), the shape generators (children reset) and pfxLinearBlend*Generator::Reset (0x007cf440: children reset, count =
+// trunc(count(0)), step 0, from = base(0), target = base(0) - so a blend over a sequence (0, 5) starts its first segment 0 -> 5,
+// e.g. the control-point flag's emblem turning at once); the base pfxGenerator::Reset does nothing (Hold, Add, Random, Keys ...).
+void ParticleInstance::loadReset(const tr::ParticleGenerator& g) {
+    for (const tr::ParticleGenerator& child : g.children) loadReset(child);
+    resetGenerator(g);
+}
+
+void ParticleInstance::loadReset(const tr::ParticleOperator& op) {
+    for (const tr::ParticleOperator& child : op.children) loadReset(child);
+    for (const tr::ParticleGenerator* g : {&op.emitter.rate, &op.emitter.point, &op.emitter.velocity, &op.emitter.colour, &op.emitter.size,
+                                           &op.emitter.growth, &op.emitter.rotation, &op.emitter.spin, &op.emitter.stretch, &op.emitter.lifetime,
+                                           &op.generator})
+        loadReset(*g);
+}
+
+void ParticleInstance::resetGenerator(const tr::ParticleGenerator& g) {
+    using K = tr::ParticleGeneratorKind;
+    SlotState& s = slots_[g.stateSlot];
+    switch (g.kind) {
+        case K::Sequence:
+            s.index = 0;
+            for (const tr::ParticleGenerator& child : g.children) resetGenerator(child);
+            break;
+        case K::Sphere:
+        case K::Box:
+        case K::Cylinder:
+            for (const tr::ParticleGenerator& child : g.children) resetGenerator(child);
+            break;
+        case K::Blend:
+            if (!g.children.empty()) {
+                resetGenerator(g.children[0]);
+                s.count = int32_t(evaluate(g.children[0], 0.0f).x);
+            } else {
+                s.count = 1;
+            }
+            s.step = 0;
+            if (g.children.size() > 1) {
+                resetGenerator(g.children[1]);
+                s.from = evaluate(g.children[1], 0.0f);
+                s.held = evaluate(g.children[1], 0.0f);
+            } else {
+                s.from = s.held = tr::ParticleValue{1, 1, 1, 1};
+            }
+            break;
+        default: break;
+    }
 }
 
 bool ParticleInstance::alive() const {

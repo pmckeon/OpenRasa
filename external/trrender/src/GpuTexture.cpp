@@ -1,10 +1,13 @@
 #include "GpuTexture.h"
+#include "Gpu.h"
 #include "Renderer.h"
 
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace {
 
@@ -17,54 +20,54 @@ struct Region {
     uint32_t depth = 1;                // 3D textures: slices
 };
 
-[[noreturn]] void fail(const char* what) { throw std::runtime_error(std::string(what) + ": " + SDL_GetError()); }
+[[noreturn]] void fail(const char* what) { throw std::runtime_error(std::string(what) + ": " + gpu::GetError()); }
 
-SDL_GPUTexture* createTexture(SDL_GPUDevice* device, SDL_GPUTextureFormat format, SDL_GPUTextureType type, uint32_t width,
+gpu::Texture* createTexture(gpu::Device* device, gpu::TextureFormat format, gpu::TextureType type, uint32_t width,
                               uint32_t height, uint32_t layers, uint32_t levels) {
-    SDL_GPUTextureCreateInfo info = {};
+    gpu::TextureCreateInfo info = {};
     info.type = type;
     info.format = format;
-    info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    info.usage = gpu::TEXTUREUSAGE_SAMPLER;
     info.width = width;
     info.height = height;
     info.layer_count_or_depth = layers;
     info.num_levels = levels;
-    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    SDL_GPUTexture* texture = SDL_CreateGPUTexture(device, &info);
-    if (!texture) fail("SDL_CreateGPUTexture");
+    info.sample_count = gpu::SAMPLECOUNT_1;
+    gpu::Texture* texture = gpu::CreateTexture(device, &info);
+    if (!texture) fail("gpu::CreateTexture");
     return texture;
 }
 
 // Uploads every region from one staging blob in a single copy pass.
-void uploadRegions(SDL_GPUDevice* device, SDL_GPUTexture* texture, const std::vector<uint8_t>& blob, const std::vector<Region>& regions) {
+void uploadRegions(gpu::Device* device, gpu::Texture* texture, const std::vector<uint8_t>& blob, const std::vector<Region>& regions) {
     frameStats().textureBytes += blob.size();
-    SDL_GPUTransferBufferCreateInfo transferInfo = {};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    gpu::TransferBufferCreateInfo transferInfo = {};
+    transferInfo.usage = gpu::TRANSFERBUFFERUSAGE_UPLOAD;
     transferInfo.size = uint32_t(blob.size());
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-    if (!transfer) fail("SDL_CreateGPUTransferBuffer");
-    void* mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    gpu::TransferBuffer* transfer = gpu::CreateTransferBuffer(device, &transferInfo);
+    if (!transfer) fail("gpu::CreateTransferBuffer");
+    void* mapped = gpu::MapTransferBuffer(device, transfer, false);
     std::memcpy(mapped, blob.data(), blob.size());
-    SDL_UnmapGPUTransferBuffer(device, transfer);
+    gpu::UnmapTransferBuffer(device, transfer);
 
-    SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(device);
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
+    gpu::CommandBuffer* commands = gpu::AcquireCommandBuffer(device);
+    gpu::CopyPass* copy = gpu::BeginCopyPass(commands);
     for (const Region& r : regions) {
-        SDL_GPUTextureTransferInfo source = {};
+        gpu::TextureTransferInfo source = {};
         source.transfer_buffer = transfer;
         source.offset = uint32_t(r.offset);          // pixels_per_row / rows_per_layer 0 = tightly packed
-        SDL_GPUTextureRegion destination = {};
+        gpu::TextureRegion destination = {};
         destination.texture = texture;
         destination.mip_level = r.mipLevel;
         destination.layer = r.layer;
         destination.w = r.width;
         destination.h = r.height;
         destination.d = r.depth;
-        SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        gpu::UploadToTexture(copy, &source, &destination, false);
     }
-    SDL_EndGPUCopyPass(copy);
-    SDL_SubmitGPUCommandBuffer(commands);
-    SDL_ReleaseGPUTransferBuffer(device, transfer);
+    gpu::EndCopyPass(copy);
+    gpu::SubmitCommandBuffer(commands);
+    gpu::ReleaseTransferBuffer(device, transfer);
 }
 
 void appendBytes(std::vector<uint8_t>& blob, const void* data, size_t size) {
@@ -148,16 +151,16 @@ std::vector<tr::Rgba8> resizeRgba(const std::vector<tr::Rgba8>& source, uint32_t
     return out;
 }
 
-SDL_GPUTexture* uploadRgbaTexture(SDL_GPUDevice* device, const void* pixels, uint32_t width, uint32_t height) {
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_2D, width, height, 1, 1);
+gpu::Texture* uploadRgbaTexture(gpu::Device* device, const void* pixels, uint32_t width, uint32_t height) {
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_R8G8B8A8_UNORM, gpu::TEXTURETYPE_2D, width, height, 1, 1);
     std::vector<uint8_t> blob;
     appendBytes(blob, pixels, size_t(width) * height * 4);
     uploadRegions(device, texture, blob, {Region{0, 0, width, height, 0}});
     return texture;
 }
 
-SDL_GPUTexture* uploadRgbaTextureMipmapped(SDL_GPUDevice* device, const std::vector<tr::Rgba8>& pixels, uint32_t width, uint32_t height) {
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_2D, width, height, 1,
+gpu::Texture* uploadRgbaTextureMipmapped(gpu::Device* device, const std::vector<tr::Rgba8>& pixels, uint32_t width, uint32_t height) {
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_R8G8B8A8_UNORM, gpu::TEXTURETYPE_2D, width, height, 1,
                                             mipCount(width, height));
     std::vector<uint8_t> blob;
     std::vector<Region> regions;
@@ -166,18 +169,121 @@ SDL_GPUTexture* uploadRgbaTextureMipmapped(SDL_GPUDevice* device, const std::vec
     return texture;
 }
 
-SDL_GPUTexture* uploadDdsTexture(SDL_GPUDevice* device, const tr::Bytes& dds) {
+namespace {
+std::mutex averagesMutex;
+std::unordered_map<const gpu::Texture*, TextureAverage> averages;
+std::unordered_map<const gpu::Texture*, std::shared_ptr<const TextureThumbnail>> thumbnails;
+uint64_t thumbnailSerial = 0;
+bool thumbnailsKept = false;
+
+TextureAverage averageOf(const std::vector<tr::Rgba8>& pixels) {
+    TextureAverage a;
+    if (pixels.empty()) return a;
+    for (const tr::Rgba8& p : pixels) {
+        const float alpha = p.alpha / 255.0f;
+        a.red += p.red / 255.0f;
+        a.green += p.green / 255.0f;
+        a.blue += p.blue / 255.0f;
+        a.alpha += alpha;
+        a.premultipliedRed += p.red / 255.0f * alpha;
+        a.premultipliedGreen += p.green / 255.0f * alpha;
+        a.premultipliedBlue += p.blue / 255.0f * alpha;
+    }
+    const float n = 1.0f / float(pixels.size());
+    float peak = 0.0f;
+    for (const tr::Rgba8& p : pixels) peak = std::max(peak, 0.299f * p.red + 0.587f * p.green + 0.114f * p.blue);
+    size_t bright = 0;
+    for (const tr::Rgba8& p : pixels) {
+        if (peak <= 0.0f || 0.299f * p.red + 0.587f * p.green + 0.114f * p.blue < 0.25f * peak) continue;
+        a.brightRed += p.red / 255.0f;
+        a.brightGreen += p.green / 255.0f;
+        a.brightBlue += p.blue / 255.0f;
+        ++bright;
+    }
+    if (bright > 0) {
+        const float m = 1.0f / float(bright);
+        a.brightRed *= m; a.brightGreen *= m; a.brightBlue *= m;
+        a.brightShare = float(bright) * n;
+    }
+    a.red *= n; a.green *= n; a.blue *= n; a.alpha *= n;
+    a.premultipliedRed *= n; a.premultipliedGreen *= n; a.premultipliedBlue *= n;
+    return a;
+}
+
+void noteAverage(const gpu::Texture* texture, const TextureAverage& a, std::vector<tr::Rgba8> pixels, uint32_t width, uint32_t height) {
+    auto thumbnail = std::make_shared<TextureThumbnail>();
+    bool keep;
+    {
+        std::lock_guard<std::mutex> lock(averagesMutex);
+        keep = thumbnailsKept;
+    }
+    if (keep && width > 0 && height > 0 && pixels.size() == size_t(width) * height) {
+        // At most 128 x 128 (a decoded RGBA texture comes whole): halved until it fits. 128, not 64: a screen's line art is a few texels
+        // wide at 512, and averaged into 64 x 64 texels its lines fall below the additive shaders' - 0.5 detail offset and vanish (the
+        // command tent's map table: a third of its light at 64, 90 % at 128 against the full texture).
+        while (width > 128 || height > 128) {
+            pixels = halveRgba(pixels, width, height);
+            width = std::max(1u, width / 2);
+            height = std::max(1u, height / 2);
+        }
+        thumbnail->width = width;
+        thumbnail->height = height;
+        thumbnail->pixels = std::move(pixels);
+    }
+    std::lock_guard<std::mutex> lock(averagesMutex);
+    averages[texture] = a;
+    thumbnail->serial = ++thumbnailSerial;
+    if (thumbnail->pixels.empty())
+        thumbnails.erase(texture);
+    else
+        thumbnails[texture] = std::move(thumbnail);
+}
+
+// A compressed level as a DDS file of its own (the header with that level's size and one mip), decoded.
+std::vector<tr::Rgba8> decodeLevel(const tr::Bytes& dds, const tr::DdsLevel& level) {
+    tr::Bytes one(dds.begin(), dds.begin() + 128);
+    auto put = [&](size_t offset, uint32_t v) { for (int k = 0; k < 4; ++k) one[offset + k] = uint8_t(v >> (8 * k)); };
+    put(12, level.height);
+    put(16, level.width);
+    put(20, level.size);
+    put(28, 1);
+    one.insert(one.end(), dds.begin() + level.offset, dds.begin() + level.offset + level.size);
+    tr::DdsHeader header;
+    return tr::decodeDds(one, header);
+}
+}  // namespace
+
+bool textureAverage(const gpu::Texture* texture, TextureAverage& out) {
+    std::lock_guard<std::mutex> lock(averagesMutex);
+    auto it = averages.find(texture);
+    if (it == averages.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void setTextureThumbnailsKept(bool kept) {
+    std::lock_guard<std::mutex> lock(averagesMutex);
+    thumbnailsKept = kept;
+}
+
+std::shared_ptr<const TextureThumbnail> textureThumbnail(const gpu::Texture* texture) {
+    std::lock_guard<std::mutex> lock(averagesMutex);
+    auto it = thumbnails.find(texture);
+    return it == thumbnails.end() ? nullptr : it->second;
+}
+
+gpu::Texture* uploadDdsTexture(gpu::Device* device, const tr::Bytes& dds) {
     const tr::DdsHeader header = tr::readDdsHeader(dds);
-    const SDL_GPUTextureFormat format = tr::ddsIsDxt1(header)   ? SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM
-                                        : tr::ddsIsDxt3(header) ? SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM
-                                        : tr::ddsIsDxt5(header) ? SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM
-                                                                : SDL_GPU_TEXTUREFORMAT_INVALID;
+    const gpu::TextureFormat format = tr::ddsIsDxt1(header)   ? gpu::TEXTUREFORMAT_BC1_RGBA_UNORM
+                                        : tr::ddsIsDxt3(header) ? gpu::TEXTUREFORMAT_BC2_RGBA_UNORM
+                                        : tr::ddsIsDxt5(header) ? gpu::TEXTUREFORMAT_BC3_RGBA_UNORM
+                                                                : gpu::TEXTUREFORMAT_INVALID;
     const bool blockAligned = (header.width & 0x3) == 0 && (header.height & 0x3) == 0;
-    if (format != SDL_GPU_TEXTUREFORMAT_INVALID && blockAligned &&
-        SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
+    if (format != gpu::TEXTUREFORMAT_INVALID && blockAligned &&
+        gpu::TextureSupportsFormat(device, format, gpu::TEXTURETYPE_2D, gpu::TEXTUREUSAGE_SAMPLER)) {
         const std::vector<tr::DdsLevel> levels = tr::ddsCompressedLevels(dds, header);
         if (!levels.empty()) {
-            SDL_GPUTexture* texture = createTexture(device, format, SDL_GPU_TEXTURETYPE_2D, header.width, header.height, 1, uint32_t(levels.size()));
+            gpu::Texture* texture = createTexture(device, format, gpu::TEXTURETYPE_2D, header.width, header.height, 1, uint32_t(levels.size()));
             std::vector<uint8_t> blob;
             std::vector<Region> regions;
             for (uint32_t k = 0; k < levels.size(); ++k) {
@@ -185,18 +291,42 @@ SDL_GPUTexture* uploadDdsTexture(SDL_GPUDevice* device, const tr::Bytes& dds) {
                 appendBytes(blob, dds.data() + levels[k].offset, levels[k].size);
             }
             uploadRegions(device, texture, blob, regions);
+            // Its average from the first level of at most 64 x 64 (box-filtered mips: about the whole texture's average; small enough
+            // to decode quickly, large enough that a glow map's bright spots are still apart from the dark around them).
+            size_t k = 0;
+            while (k + 1 < levels.size() && (levels[k].width > 64 || levels[k].height > 64)) ++k;
+            try {
+                std::vector<tr::Rgba8> small = decodeLevel(dds, levels[k]);
+                const TextureAverage average = averageOf(small);
+                // The thumbnail (kept only for the ray tracer's glow lights) from the first level of at most 128 x 128.
+                bool keep;
+                {
+                    std::lock_guard<std::mutex> lock(averagesMutex);
+                    keep = thumbnailsKept;
+                }
+                size_t t = k;
+                if (keep)
+                    while (t > 0 && levels[t - 1].width <= 128 && levels[t - 1].height <= 128) --t;
+                if (t != k)
+                    noteAverage(texture, average, decodeLevel(dds, levels[t]), levels[t].width, levels[t].height);
+                else
+                    noteAverage(texture, average, std::move(small), levels[k].width, levels[k].height);
+            } catch (const std::exception&) {
+            }
             return texture;
         }
     }
     tr::DdsHeader decoded;
     const std::vector<tr::Rgba8> pixels = tr::decodeDds(dds, decoded);
-    return uploadRgbaTextureMipmapped(device, pixels, decoded.width, decoded.height);
+    gpu::Texture* texture = uploadRgbaTextureMipmapped(device, pixels, decoded.width, decoded.height);
+    noteAverage(texture, averageOf(pixels), pixels, decoded.width, decoded.height);
+    return texture;
 }
 
-SDL_GPUTexture* uploadDdsVolumeTexture(SDL_GPUDevice* device, const tr::Bytes& dds) {
+gpu::Texture* uploadDdsVolumeTexture(gpu::Device* device, const tr::Bytes& dds) {
     tr::DdsHeader header;
     const std::vector<tr::Rgba8> pixels = tr::decodeDdsVolume(dds, header);
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_3D, header.width, header.height,
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_R8G8B8A8_UNORM, gpu::TEXTURETYPE_3D, header.width, header.height,
                                             header.depth, 1);
     std::vector<uint8_t> blob;
     appendBytes(blob, pixels.data(), pixels.size() * 4);
@@ -206,7 +336,7 @@ SDL_GPUTexture* uploadDdsVolumeTexture(SDL_GPUDevice* device, const tr::Bytes& d
     return texture;
 }
 
-SDL_GPUTexture* uploadDdsCubeTexture(SDL_GPUDevice* device, const tr::Bytes& dds) {
+gpu::Texture* uploadDdsCubeTexture(gpu::Device* device, const tr::Bytes& dds) {
     const tr::DdsHeader header = tr::readDdsHeader(dds);
     const std::vector<tr::DdsLevel> levels = tr::ddsCompressedLevels(dds, header);
     if (levels.empty()) throw std::runtime_error("not a block-compressed DDS");
@@ -214,13 +344,13 @@ SDL_GPUTexture* uploadDdsCubeTexture(SDL_GPUDevice* device, const tr::Bytes& dds
     size_t faceBytes = 0;
     for (const tr::DdsLevel& level : levels) faceBytes += level.size;
     if (dds.size() < levels[0].offset + 6 * faceBytes) throw std::runtime_error("not a cube map");
-    const SDL_GPUTextureFormat format = tr::ddsIsDxt1(header)   ? SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM
-                                        : tr::ddsIsDxt3(header) ? SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM
-                                        : tr::ddsIsDxt5(header) ? SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM
-                                                                : SDL_GPU_TEXTUREFORMAT_INVALID;
-    if (format != SDL_GPU_TEXTUREFORMAT_INVALID && (header.width & 0x3) == 0 &&
-        SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_CUBE, SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
-        SDL_GPUTexture* texture = createTexture(device, format, SDL_GPU_TEXTURETYPE_CUBE, header.width, header.height, 6, uint32_t(levels.size()));
+    const gpu::TextureFormat format = tr::ddsIsDxt1(header)   ? gpu::TEXTUREFORMAT_BC1_RGBA_UNORM
+                                        : tr::ddsIsDxt3(header) ? gpu::TEXTUREFORMAT_BC2_RGBA_UNORM
+                                        : tr::ddsIsDxt5(header) ? gpu::TEXTUREFORMAT_BC3_RGBA_UNORM
+                                                                : gpu::TEXTUREFORMAT_INVALID;
+    if (format != gpu::TEXTUREFORMAT_INVALID && (header.width & 0x3) == 0 &&
+        gpu::TextureSupportsFormat(device, format, gpu::TEXTURETYPE_CUBE, gpu::TEXTUREUSAGE_SAMPLER)) {
+        gpu::Texture* texture = createTexture(device, format, gpu::TEXTURETYPE_CUBE, header.width, header.height, 6, uint32_t(levels.size()));
         std::vector<uint8_t> blob;
         std::vector<Region> regions;
         for (uint32_t face = 0; face < 6; ++face)
@@ -232,7 +362,7 @@ SDL_GPUTexture* uploadDdsCubeTexture(SDL_GPUDevice* device, const tr::Bytes& dds
         return texture;
     }
     // Fallback: decode each face (a one-face copy of the file) and generate mips.
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_CUBE, header.width, header.height, 6,
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_R8G8B8A8_UNORM, gpu::TEXTURETYPE_CUBE, header.width, header.height, 6,
                                             mipCount(header.width, header.height));
     std::vector<uint8_t> blob;
     std::vector<Region> regions;
@@ -246,9 +376,9 @@ SDL_GPUTexture* uploadDdsCubeTexture(SDL_GPUDevice* device, const tr::Bytes& dds
     return texture;
 }
 
-SDL_GPUTexture* uploadRgbaCubeArray(SDL_GPUDevice* device, const std::vector<std::vector<tr::Rgba8>>& faces, uint32_t size) {
+gpu::Texture* uploadRgbaCubeArray(gpu::Device* device, const std::vector<std::vector<tr::Rgba8>>& faces, uint32_t size) {
     const uint32_t count = uint32_t(faces.size());
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_CUBE_ARRAY, size, size, count,
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_R8G8B8A8_UNORM, gpu::TEXTURETYPE_CUBE_ARRAY, size, size, count,
                                             mipCount(size, size));
     std::vector<uint8_t> blob;
     std::vector<Region> regions;
@@ -257,9 +387,9 @@ SDL_GPUTexture* uploadRgbaCubeArray(SDL_GPUDevice* device, const std::vector<std
     return texture;
 }
 
-SDL_GPUTexture* uploadRgbaCube(SDL_GPUDevice* device, const std::vector<std::vector<tr::Rgba8>>& faces, uint32_t size) {
+gpu::Texture* uploadRgbaCube(gpu::Device* device, const std::vector<std::vector<tr::Rgba8>>& faces, uint32_t size) {
     if (faces.size() != 6) throw std::runtime_error("a cube map needs 6 faces");
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_CUBE, size, size, 6, mipCount(size, size));
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_R8G8B8A8_UNORM, gpu::TEXTURETYPE_CUBE, size, size, 6, mipCount(size, size));
     std::vector<uint8_t> blob;
     std::vector<Region> regions;
     for (uint32_t face = 0; face < 6; ++face) appendMipChain(blob, regions, faces[face], size, size, face);
@@ -267,9 +397,9 @@ SDL_GPUTexture* uploadRgbaCube(SDL_GPUDevice* device, const std::vector<std::vec
     return texture;
 }
 
-SDL_GPUTexture* uploadDxt1Array(SDL_GPUDevice* device, const std::vector<tr::Bytes>& files, uint32_t size) {
+gpu::Texture* uploadDxt1Array(gpu::Device* device, const std::vector<tr::Bytes>& files, uint32_t size) {
     if (files.empty() || (size & 0x3) != 0) return nullptr;
-    if (!SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D_ARRAY, SDL_GPU_TEXTUREUSAGE_SAMPLER))
+    if (!gpu::TextureSupportsFormat(device, gpu::TEXTUREFORMAT_BC1_RGBA_UNORM, gpu::TEXTURETYPE_2D_ARRAY, gpu::TEXTUREUSAGE_SAMPLER))
         return nullptr;
     std::vector<std::vector<tr::DdsLevel>> chains;
     uint32_t levelCount = 0xFFFFFFFF;
@@ -287,7 +417,7 @@ SDL_GPUTexture* uploadDxt1Array(SDL_GPUDevice* device, const std::vector<tr::Byt
         levelCount = std::min<uint32_t>(levelCount, uint32_t(levels.size()));
         chains.push_back(std::move(levels));
     }
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D_ARRAY, size, size,
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_BC1_RGBA_UNORM, gpu::TEXTURETYPE_2D_ARRAY, size, size,
                                             uint32_t(files.size()), levelCount);
     std::vector<uint8_t> blob;
     std::vector<Region> regions;
@@ -301,9 +431,9 @@ SDL_GPUTexture* uploadDxt1Array(SDL_GPUDevice* device, const std::vector<tr::Byt
     return texture;
 }
 
-SDL_GPUTexture* uploadRgbaArray(SDL_GPUDevice* device, const std::vector<std::vector<tr::Rgba8>>& layers, uint32_t size) {
+gpu::Texture* uploadRgbaArray(gpu::Device* device, const std::vector<std::vector<tr::Rgba8>>& layers, uint32_t size) {
     const uint32_t count = std::max<uint32_t>(1, uint32_t(layers.size()));
-    SDL_GPUTexture* texture = createTexture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTURETYPE_2D_ARRAY, size, size, count,
+    gpu::Texture* texture = createTexture(device, gpu::TEXTUREFORMAT_R8G8B8A8_UNORM, gpu::TEXTURETYPE_2D_ARRAY, size, size, count,
                                             mipCount(size, size));
     std::vector<uint8_t> blob;
     std::vector<Region> regions;

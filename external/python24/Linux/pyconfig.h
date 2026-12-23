@@ -1,4 +1,4 @@
-/* pyconfig.h for Linux x86_64 with glibc, written by hand from the 2.4.6 release's pyconfig.h.in (the release's configure is
+/* pyconfig.h for Linux x86_64 with glibc (and macOS: the __APPLE__ block at the end), written by hand from the 2.4.6 release's pyconfig.h.in (the release's configure is
    not run here). Choices that keep the scripts' behaviour as on Windows (PC/pyconfig.h, the client's python24.dll):
    - Py_UNICODE is 2 bytes (UCS-2), as on Windows; wchar_t is 4 bytes here, so it is not "usable" as Py_UNICODE.
    - threads on (pthreads), as WITH_THREAD on Windows.
@@ -189,5 +189,17 @@
 #define HAVE_WCSCOLL 1
 #define HAVE_WORKING_TZSET 1
 
+/* macOS (Apple clang, arm64 / x86_64): the same LP64 configuration, less what glibc has and Darwin does not. */
+#ifdef __APPLE__
+#undef HAVE_LIBINTL_H            /* no gettext in the system */
+#undef HAVE_NETPACKET_PACKET_H
+#undef HAVE_PTY_H                /* openpty is in <util.h> */
+#undef MAJOR_IN_SYSMACROS        /* major / minor come from <sys/types.h> */
+#undef HAVE_MREMAP
+#undef HAVE_FDATASYNC
+#undef HAVE_STAT_TV_NSEC         /* st_mtimespec, not st_mtim */
+#undef SIZEOF_FPOS_T
+#define SIZEOF_FPOS_T 8
+#endif
 
 #endif /* Py_PYCONFIG_H */

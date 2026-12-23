@@ -197,6 +197,13 @@ struct ParticleSystem {
     // build, and retail's system update has one caller, the per-frame SceneParticle step: the game never warms systems up.
     float warmupInterval = 0;
     uint32_t warmupCount = 0;
+    // The PSYS's BBOX chunk = the system's culling shape (pfxParticleSystem::Unserialize reads it into the body's phyBoundingBox; retail
+    // 0x00584303: a radius at or below 0.5 becomes a sphere of radius 1 about the stored centre). v2: u8 isEmpty, min, max, centre,
+    // radius (v1: no isEmpty byte). hasBounds false: v1 files (no BBOX).
+    bool hasBounds = false;
+    bool boundsEmpty = false;
+    Vec3 boundsMin{0, 0, 0}, boundsMax{0, 0, 0}, boundsCentre{0, 0, 0};
+    float boundsRadius = 0;
     uint32_t stateCount = 0;                // generators + operators (their stateSlot values are 0 .. stateCount - 1)
 };
 
@@ -516,6 +523,18 @@ struct SfxProjectile {
     float gravity = 0;                           // m_gravity
     std::string arrivalPackage;                  // m_arrivalPackageId
 };
+// `TCKL` culling shape tickle v1-3 (TRasa::SfxCullingShapeTickleEvent; retail factory 0x00753be0, unserializer 0x0075b960, trigger
+// 0x0075b610 -> product 0x00771ad0 / Update 0x00771c70; traced 2026-12-15): u8 marker (+ 8); v3 only: u32 maxCount (+ 0xc), u32 intervalMs
+// (+ 0x10). v1 / v2 read the marker only (the 2007 build's v2 frame limit u32 is skipped by retail) and keep the factory's 0 / 2000. The
+// product re-measures its body's culling shape at once and then every intervalMs (Update: elapsed starts at the interval; at or past it:
+// every piece's shape rebuilt from the current pose (FUN_005dc570 -> FUN_005d9fc0), the body container re-files the body, elapsed 0,
+// count + 1; done when maxCount != 0 and count reaches it; elapsed += the frame's ms), while the body lives. Shipped: 103 events - death,
+// spawn and a few ability packages; v3 mostly 0 / 2000, a few 1 / 2000, 0 / 1100, 0 / 500, 0 / 100.
+struct SfxCullingShapeTickle {
+    uint32_t marker = 0;
+    uint32_t maxCount = 0;          // 0 = no limit
+    uint32_t intervalMs = 2000;
+};
 struct SfxTimer {
     uint32_t marker = 0;
     float duration = 0, minDelay = 1, maxDelay = 1;
@@ -586,6 +605,7 @@ struct SfxPackage {
     std::vector<SfxSound> sounds;
     std::vector<SfxTimer> timers;
     std::vector<uint32_t> stops;                 // `STOP` events' markers
+    std::vector<SfxCullingShapeTickle> tickles;  // `TCKL`
     std::vector<SfxTracer> tracers;
     std::vector<SfxParticleTowards> towards;
     std::vector<SfxParticle> plainParticles;     // `PFX `

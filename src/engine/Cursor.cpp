@@ -1,5 +1,6 @@
 // Cursor.cpp - see Cursor.h.
 #include "Cursor.h"
+#include "DevEnv.h"
 
 #include <SDL3/SDL.h>
 
@@ -112,14 +113,6 @@ SDL_Cursor* makeCursor(const Resources& r, uint32_t groupId) {
             }
             if ((c[m + size_t(x / 8)] >> (7 - x % 8)) & 1) a = 0;
             out[0] = red, out[1] = g, out[2] = b, out[3] = a;
-        }
-    }
-    // OPENRASA_CURSORDUMP=<folder> (tests): each cursor's pixels as raw RGBA (<group id>.rgba, width x height).
-    if (const char* dump = std::getenv("OPENRASA_CURSORDUMP"); dump && *dump) {
-        const std::string file = (std::filesystem::u8path(dump) / (std::to_string(groupId) + ".rgba")).string();
-        if (FILE* f = std::fopen(file.c_str(), "wb")) {
-            for (int y = 0; y < height; ++y) std::fwrite(static_cast<uint8_t*>(s->pixels) + size_t(y) * size_t(s->pitch), 4, size_t(width), f);
-            std::fclose(f);
         }
     }
     SDL_Cursor* cursor = SDL_CreateColorCursor(s, hotX, hotY);

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <Python.h>
+#include "Gpu.h"
 
 #include <SDL3/SDL.h>
 
@@ -50,17 +51,24 @@ void setAssetsAsync(bool on);
 bool setTerrainForceFullUpdate();
 // gameclient.IsGeometryBuilding (0x004d9650): terrain chunks are still to be built; ForceCameraPositionUpdate (0x004d9600): build the terrain
 // the camera wants at the next frame, all of it.
+bool staticCellLoaded(float x, float z);   // FUN_00522350: the static grid cell holding the point is loaded
 bool terrainBuilding();
 void buildTerrainAround(float x, float y, float z);   // extern_gameclient_world.GetSingleton(): AddTerrain, SetTerrainVisSettings, ...   // gameclient.GetMapFileAsBuffer, ReleaseMapFile, GetAppConfig, ForceCameraSettings, ...
 // The world's picture at width x height when the world is displayed (nullptr otherwise); between frames its loads go on either way.
-// The scene's GPU commands are recorded on the renderer's own thread (OPENRASA_SYNCRECORD=1: here, as before) - finishRender() waits
+// The scene's GPU commands are recorded on the renderer's own thread - finishRender() waits
 // for them; call it before submitting a command buffer that uses the returned texture and before the next frame's world work.
-SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, int width, int height, float dt);
+gpu::Texture* render(gpu::CommandBuffer* commands, gpu::Device* device, int width, int height, float dt);
 void finishRender();
+// One frame behind (the d3d9 build; OPENRASA_SYNCRECORD=1 turns it off): render() only prepares and queues the frame, the caller shows
+// the last frame (finishRender, then the world texture holds it) and then kick() starts this one's recording - which runs while the next
+// frame is prepared. Otherwise render() starts the recording itself and kick() does nothing.
+bool oneFrameBehind();
+void kick();
 // The last render()'s scene texture size (larger than the frame while supersampling: drawn down with a linear filter) and whether its
 // frame goes through the software anti-aliasing pass (AntiAliasPass) on the way to the UI frame.
 void sceneSize(int& width, int& height);
 bool antiAliasScene();
+bool fxaaScene();   // OpenRasa's FXAA in place of the software anti-aliasing (Client.Graphics.FXAA)
 // The SCRF screen filters running at the last render() (the PostEffect phase), oldest first.
 std::vector<render::ScreenFilterPass::Filter> screenFilters();
 void shutdown();
@@ -87,6 +95,7 @@ void cameraDir(float& yaw, float& pitch, float& roll);
 // (FUN_005e8ec0), its size, the World's terrain segment test (FUN_0090abf0, World + 0x304) and the scene's body pick (FUN_007fe330, type 5).
 bool viewRay(float px, float py, float origin[3], float direction[3]);
 bool frameSize(int& width, int& height);
+bool rayTracingSupported();   // the GPU has ray queries (World.cpp)
 bool terrainSegment(const float a[3], float b[3]);
 bool pickBodies(const float origin[3], const float direction[3], float length, const std::function<bool(uint64_t)>& accept, float& t,
                 uint64_t& entity);
@@ -107,6 +116,8 @@ void setCameraPivot(uint64_t entity, uint32_t connectionPoint, const std::string
 bool scriptBodyDrawn(uint64_t entity);
 std::string worldProfileReport();   // OPENRASA_FRAMETIME: the world render's mean section times since the last report
 std::string worldLastFrameReport();   // the last frame's sections over 1 ms (slow-frame reports)
+// EntityBody.TickleCullingShape: the script body's culling shape re-measured from its current pose (SceneView::tickleScriptBodyShape).
+void tickleCullingShape(uint64_t entity);
 // The script body's relevance (SceneBody + 0xe4); false when the scene has no such body.
 bool scriptBodyRelevance(uint64_t entity, float& out);
 // AttachToEntity's snap (SceneView::decorationSnap): the child's position and rotation (x y z w); false while the models are not loaded.

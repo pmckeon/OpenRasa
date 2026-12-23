@@ -16,6 +16,7 @@
 #pragma once
 
 #include "../media/Bink.h"
+#include "Gpu.h"
 
 #include <SDL3/SDL.h>
 
@@ -36,7 +37,7 @@ public:
     int width() const { return movie_.width(); }
     int height() const { return movie_.height(); }
     // The current picture on the GPU (uploaded on the command buffer when it changed; outside any pass).
-    SDL_GPUTexture* texture(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands);
+    gpu::Texture* texture(gpu::Device* device, gpu::CommandBuffer* commands);
 
 private:
     double clock() const;
@@ -48,8 +49,9 @@ private:
     int shown_ = -1;                      // the frame on screen
     std::vector<uint8_t> rgba_;
     bool changed_ = false;
-    SDL_GPUDevice* device_ = nullptr;
-    SDL_GPUTexture* texture_ = nullptr;
+    bool pictureStale_ = false;           // a frame decoded since the last conversion (converted when drawn)
+    gpu::Device* device_ = nullptr;
+    gpu::Texture* texture_ = nullptr;
 };
 
 }  // namespace engine::ui

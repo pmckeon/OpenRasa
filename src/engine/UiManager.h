@@ -47,6 +47,29 @@ struct MouseHandler {
     PyObject* callback = nullptr;
 };
 
+// A member most widgets never use, made on first (non-const) use: SceneView's settings are 520 of a widget's 1,312 bytes, and the
+// layout holds ~38,000 widgets (templates included) - 20 MB, which a 2 GB XP process has to spare. A const read of one never made gives
+// the defaults.
+template <class T>
+class Lazy {
+public:
+    T* operator->() {
+        if (!p_) p_.reset(new T());
+        return p_.get();
+    }
+    const T* operator->() const { return p_ ? p_.get() : &empty(); }
+    T& operator*() { return *operator->(); }
+    const T& operator*() const { return *operator->(); }
+    const T& view() const { return *operator->(); }   // reads that must not make it
+
+private:
+    static const T& empty() {
+        static const T e{};
+        return e;
+    }
+    std::unique_ptr<T> p_;
+};
+
 struct Widget {
     Kind kind = Kind::Widget;
     std::string tag;                     // the element's tag in the export
@@ -74,6 +97,9 @@ struct Widget {
     // Press 10000005 (FUN_008e7a10); EditBox AddChar / DelChar / Cursor (+ 0x1B4 ..), the first two 10000025 (FUN_008ce7a0).
     long defaultWidgetPlayer = 0, defaultBitmapPlayer = 0;   // the AnimManager handles GetDefault*AnimId gave out (0 none yet)
     long widgetAnimLast = -1, bitmapAnimLast = -1;          // the default animations' elapsed ms at the last update (-1 restarted)
+    // defaultAnimEvents' lookup of each default animation's length and playback (the names never change after the widget is built)
+    const void* defaultAnimInfo[2] = {nullptr, nullptr};
+    bool defaultAnimInfoSet[2] = {false, false};
     int highlightSound = 0, unhighlightSound = 0, pressSound = 0, unpressSound = 0, toggleSound = 0, untoggleSound = 0;
     int addCharSound = 0, delCharSound = 0, cursorSound = 0;
     // WidgetComposite.
@@ -138,10 +164,10 @@ struct Widget {
     bool dndTargetValid = false, dndArmed = false;
     int dndState = 4;
     int dndDropX = 0, dndDropY = 0;
-    std::map<std::string, std::u16string> dndData;
+    Lazy<std::map<std::string, std::u16string>> dndData;
     // SceneView: what its 3D view shows (Python SetupSceneView / AddBody / SetCameraPos / SetClearColor; the export's fieldOfView,
     // nearPlane, farPlane, cameraPosition), and the engine's renderer of it (scene::SceneWidget; goes with the widget).
-    scene::SceneSettings scene;
+    Lazy<scene::SceneSettings> scene;
     std::shared_ptr<scene::SceneWidget> sceneRenderer;
     // A buffered SceneView (the loader's "buffered": its view is a gfxBufferedView, tag 'VBFG') draws into its own image and redraws it
     // only when its timer has run + 0x2C0 ms (FUN_0068a680: elapsed < interval -> the last image again; 0 from the constructor = every
@@ -150,6 +176,7 @@ struct Widget {
     bool sceneBuffered = false, sceneStatic = false;
     uint32_t sceneInterval = 0;            // ms; 0xFFFFFFFF = never again
     uint64_t sceneDrawnAt = 0;             // SDL ticks of the last image
+    uint64_t sceneUsedAt = 0;              // SDL ticks the view was last drawn on screen (its renderer is let go 10 s after)
     int sceneDrawnW = 0, sceneDrawnH = 0;
     float sceneSkipped = 0;                // seconds not yet given to the scene (frames that reused the image)
     void* sceneImage = nullptr;            // the last image (the SceneWidget's colour target)
@@ -162,10 +189,11 @@ struct Widget {
     PyObject* resolutionCallback = nullptr;
 
     PyObject* python = nullptr;          // the widget's PyUIObject (created on first use, then kept)
-    std::multimap<int, PyObject*> messageHandlers;
+    // (lazy: MSVC's map allocates its head node when constructed - four per widget, ~150,000 blocks)
+    Lazy<std::multimap<int, PyObject*>> messageHandlers;
     std::vector<KeyHandler> keyHandlers;
     std::vector<MouseHandler> mouseHandlers;
-    std::map<int, PyObject*> animHandlers, imeHandlers;
+    Lazy<std::map<int, PyObject*>> animHandlers, imeHandlers;
     PyObject* anyHandler = nullptr;
 
     ~Widget();
@@ -240,6 +268,7 @@ public:
     std::vector<std::u16string> imeCandidates;
     int imeCandidateSelection = 0;
     std::vector<Widget*> dndWidgets;
+    std::set<Widget*> sceneOwners;   // SceneView widgets holding a scene renderer (UiRender renderScenes)
     std::vector<std::unique_ptr<Widget>> doomed;
     // A template's widgets for parent, not added (FUN_008968b0: the template by name, FUN_00898d50; built by the factory, FUN_008a8ca0).
     std::unique_ptr<Widget> buildTemplate(const std::string& templateName, Widget* parent);

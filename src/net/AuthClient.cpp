@@ -1,4 +1,5 @@
 #include "AuthClient.h"
+#include "DevEnv.h"
 
 #include "AuthCrypt.h"
 
@@ -33,7 +34,7 @@ void put(std::vector<uint8_t>& out, uint32_t v, int bytes) {
 
 bool logging() {
     static const bool on = [] {
-        const char* v = std::getenv("OPENRASA_NETLOG");
+        const char* v = devEnv("OPENRASA_NETLOG");
         return v && *v == '1';
     }();
     return on;

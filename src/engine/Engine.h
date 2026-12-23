@@ -7,6 +7,7 @@
 #pragma once
 
 #include "Rqs.h"
+#include "Gpu.h"
 #include <functional>
 #include "CommandLine.h"
 #include "UiCanvas.h"
@@ -46,7 +47,7 @@ std::string slowFrameNote();   // the last frame()'s sections of 1 ms or more (d
 bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quads);
 void renderUiCpu(int pixelWidth, int pixelHeight, std::vector<uint8_t>& rgba);
 // The SceneView widgets' 3D views among the quads (before the UI pass).
-void renderScenes(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, std::vector<UiCanvas::Quad>& quads, float dt);   // the same UI composited on the CPU (tests)
+void renderScenes(gpu::CommandBuffer* commands, gpu::Device* device, std::vector<UiCanvas::Quad>& quads, float dt);   // the same UI composited on the CPU (tests)
 // Input. Positions are pixels of a pixelWidth x pixelHeight screen; modifiers 1 Shift, 2 Alt, 4 Control (uievent.eMod*).
 // The display mode the options ask for (the Graphics option observer, OptionObserverGraphics slot 2 = FUN_00539b50, which queues a mode
 // change in the app - + 0x218 pending, + 0x21C width, + 0x220 height, + 0x224 fullscreen - and sets the refresh rate / vsync with a
@@ -62,7 +63,7 @@ struct VideoRequest {
     // Client.Graphics.WindowedX / WindowedY (start-up only): the window's outer top-left in windowed mode (CreateEngineWindow
     // FUN_0059e790 creates the window there).
     int windowedX = 0, windowedY = 0;
-    // OpenRasa option, not the exe's (client.cfg [Options] Client.OpenRasa.BorderlessFullscreen, default False; read at
+    // OpenRasa option, not the exe's (client.cfg [Options] Client.Graphics.BorderlessFullscreen, default False; read at
     // start-up only): fullscreen as a borderless window at the desktop's mode instead of exclusive fullscreen at the chosen
     // resolution, so clicking another monitor does not minimise the game. Named under Client. because the client.cfg save (as
     // the exe's) writes only the persistent options whose path contains "Client." - the first name, OpenRasa.Graphics.*, was
@@ -79,6 +80,8 @@ bool closeBlocked();
 void setSupportedSampleCounts(const std::vector<uint32_t>& counts);
 // The video quality level (render settings + 0xB8: 0 .. 5 the presets, 6 Custom).
 int videoQuality();
+// Client.Graphics.FrameRateCap (/cl_fpscap): frames a second main.cpp paces to, 0 = none.
+int frameRateCap();
 // gameclient.SaveScreenShot's file: the next frame drawn is saved there (format 0 BMP, 1 JPEG); false when none is asked for.
 bool takeScreenshotRequest(std::string& path, int& format);
 // The display gamma the options set: Client.Graphics.Gamma v (default 100, 0x00bc79e4) -> g = v x 0.5 x 0.01 + 0.5 (the Graphics
@@ -108,20 +111,44 @@ struct WorldGraphics {
     bool deferredLighting = true;       // Client.Graphics.DeferredLighting (render settings bit 19 clear)
     bool refractions = true;            // Client.Graphics.Refractions (render settings bit 18 clear)
     bool waterReflections = false;      // OpenRasa's extra: Client.Graphics.Reflections (bit 17 clear)
+    bool rayShadows = false;            // OpenRasa's experimental ray tracing: /rt_shadows or OPENRASA_RTSHADOWS=1 (Vulkan with ray queries)
+    bool rayView = false;               // its debug view: /rt_view or OPENRASA_RTVIEW=1
+    bool rayReflections = false;        // ray-traced reflections: /rt_reflections or OPENRASA_RTREFLECTIONS=1
+    bool rayGlossy = true;              // their glossy extension: /rt_glossy (OPENRASA_RTGLOSSY=0 starts with it off)
+    bool raySky = false;                // ray-traced sky occlusion: /rt_sky or OPENRASA_RTSKY=1
+    bool rayGlow = false;               // glow as light: /rt_glow or OPENRASA_RTGLOW=1
+    bool rayBounce = false;             // one-bounce light: /rt_bounce or OPENRASA_RTBOUNCE=1
+    int rayQuality = 2;                 // ray tracing quality 0 low / 1 medium / 2 high: /rt low, /rt medium, /rt high
+    float rayGlowPower = 1.0f;          // the ray-traced glow lights' strength: /rt_glowpower <percent> / 100
+    bool rayPlacedLights = true;        // the map's free-standing lights (lights.xml): /rt_placed toggles, OPENRASA_RTNOPLACED=1 starts without
     bool fakeShadows = true;            // Client.Graphics.FakeShadows (render settings bit 23 clear)
-    bool terrainNormalGlowSpec = false; // render settings bit 16 (/dl_hqt): the terrain's TechniqueMode 1 on a deferred frame
+    bool terrainNormalGlowSpec = false; // render settings bit 16 (/dl_hqt) or Client.Graphics.HighQualityTerrain: the terrain's TechniqueMode 1 on a deferred frame
+    float softParticles = 0.0f;         // OpenRasa's extra: Client.Graphics.SoftParticles - the fade distance (m), 0 off
+    bool pvs = false;                   // OpenRasa's extra: Client.Graphics.PVS (SceneView::usePvs)
+    float bloom = 0.0f;                 // OpenRasa's extra: Client.Graphics.Bloom / 100 (0 off)
+    int bloomView = 0;
+    int rayLightView = 0;               // OpenRasa's debug views: 1 /dl_showglowlight, 2 /dl_showbouncelight (ray tracing)                  // OpenRasa's debug views: 1 /dl_showbloom (the bloom's light alone), 2 /dl_showbloomsource
+    bool darkRoom = false;              // OpenRasa's debug view /dl_darkroom: every light off (SceneView::darkRoom)
+    int anisotropy = 0;                 // OpenRasa's extra: Client.Graphics.AnisotropicFiltering (0 off, 2 / 4 / 8 / 16)
     bool disableLods = false;           // render settings bit 7 "Disable LODs" (LODHandler_TR::SubmitGeometry draws level 0)
     float viewDistance = 1.0f;          // Client.Graphics.ViewDistance / 100 (render settings + 0x24)
     float terrainQuality = 1.0f;        // Client.Graphics.TerrainQuality / 100 (render settings + 0x28; the terrain mesh's tolerances)
     int textureQuality = 2;             // Client.Graphics.TextureQuality: 0 Low, 1 Medium, 2 High (render settings + 0x2C)
+    bool fxaa = false;                  // OpenRasa's extra: Client.Graphics.FXAA - FXAA in place of the software anti-aliasing
     bool softwareAntiAlias = false;     // Client.Graphics.AntiAliasing: TRAntiAlias over the finished scene (render settings bit 6 clear)
     uint32_t multiSample = 0;           // HardwareFSAA without deferred lighting: the multisample count (device + 0x2f0)
     float superSampling = 1.0f;         // HardwareFSAA with deferred lighting: the scene's scale per axis, sqrt(factor) clamped to 1 .. 2
-    // The debug views and switches (gameclient.ParseDLCommand / CallDebugFunction, render settings bits): the G-buffer view (2 normals,
-    // 3 specular intensity, 4 albedo, 5 specular power), the light buffer, render bits 2 Hide Non-Actors, 3 Hide VFX, 10 Disable
+    // The debug switches (gameclient.CallDebugFunction, render settings bits): render bits 2 Hide Non-Actors, 3 Hide VFX, 10 Disable
     // Particles, the terrain's bit 2 Hide Terrain.
-    int debugView = 0;
-    bool showLight = false;
+    // The game's own debug display (VisualQuality::Apply FUN_007bfd10 -> PostRender_DisplayDebug): 3 diffuse, 4 normals, 5 depth,
+    // 6 specular power, 7 specular intensity, 8 glow, 9 edges, 10 diffuse light, 11 specular light, 12 light (0: none) - the
+    // d3d9 renderer draws PalUIDeferred.fx with DisplayBufferIndex = this - 2, the Vulkan one the same views in its composite.
+    int displayDebug = 0;
+    // VisualQuality::Apply (FUN_007be550): /dl_overdraw or /dl_overdrawexpert -> view render mode 2, /dl_complexity -> 3 (every piece
+    // drawn with its RenderMode 2 / 3 technique, no deferred lighting); the post-render PalUIDebug.fx display mode 0 for overdraw, 1 for
+    // complexity, none for overdrawexpert alone (-1).
+    int debugRenderMode = 0;
+    int debugDisplayMode = -1;
     bool hideNonActors = false, hideVfx = false, noParticles = false, hideTerrain = false;
 };
 WorldGraphics worldGraphics();

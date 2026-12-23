@@ -96,11 +96,11 @@ Widget::~Widget() {
     drop(updateCallback);
     drop(resolutionCallback);
     drop(anyHandler);
-    for (auto& [k, v] : messageHandlers) Py_XDECREF(v);
+    for (auto& [k, v] : messageHandlers.view()) Py_XDECREF(v);
     for (auto& h : keyHandlers) Py_XDECREF(h.callback);
     for (auto& h : mouseHandlers) Py_XDECREF(h.callback);
-    for (auto& [k, v] : animHandlers) Py_XDECREF(v);
-    for (auto& [k, v] : imeHandlers) Py_XDECREF(v);
+    for (auto& [k, v] : animHandlers.view()) Py_XDECREF(v);
+    for (auto& [k, v] : imeHandlers.view()) Py_XDECREF(v);
 }
 
 Widget* Widget::child(const std::string& name) const {
@@ -186,19 +186,19 @@ std::unique_ptr<Widget> Manager::build(const tr::XmlNode& n, Widget* parent) {
     if (kind == Kind::SceneView) {
         w->sceneBuffered = boolAttr(n, "buffered", false);   // the loader FUN_008b9170
         auto real = [&](const char* name, float fallback) { return n.hasAttribute(name) ? float(std::atof(n.attribute(name).c_str())) : fallback; };
-        w->scene.fieldOfView = real("fieldOfView", w->scene.fieldOfView);
-        w->scene.nearPlane = real("nearPlane", w->scene.nearPlane);
-        w->scene.farPlane = real("farPlane", w->scene.farPlane);
-        w->scene.camera = {real("cameraPositionX", 0), real("cameraPositionY", 0), real("cameraPositionZ", 0)};
+        w->scene->fieldOfView = real("fieldOfView", w->scene->fieldOfView);
+        w->scene->nearPlane = real("nearPlane", w->scene->nearPlane);
+        w->scene->farPlane = real("farPlane", w->scene->farPlane);
+        w->scene->camera = {real("cameraPositionX", 0), real("cameraPositionY", 0), real("cameraPositionZ", 0)};
         // cameraYaw / cameraPitch / cameraRoll (read only when all three are present - each read stops the chain on failure) ->
         // D3DXQuaternionRotationYawPitchRoll(yaw, pitch, roll) (0x0043d3c0) -> the camera node's rotation (matTransform::SetQuaternion).
         // The element form cameraOrientation (FUN_008cb1b0) is not read here (the export has none).
         if (n.hasAttribute("cameraYaw") && n.hasAttribute("cameraPitch") && n.hasAttribute("cameraRoll")) {
             const float y = real("cameraYaw", 0) * 0.5f, p = real("cameraPitch", 0) * 0.5f, r = real("cameraRoll", 0) * 0.5f;
             const float cy = std::cos(y), sy = std::sin(y), cp = std::cos(p), sp = std::sin(p), cr = std::cos(r), sr = std::sin(r);
-            w->scene.orientation = {cy * sp * cr + sy * cp * sr, sy * cp * cr - cy * sp * sr, cy * cp * sr - sy * sp * cr, cy * cp * cr + sy * sp * sr};
+            w->scene->orientation = {cy * sp * cr + sy * cp * sr, sy * cp * cr - cy * sp * sr, cy * cp * sr - sy * sp * cr, cy * cp * cr + sy * sp * sr};
         }
-        w->scene.clear = {real("clearColorR", 0) / 255, real("clearColorG", 0) / 255, real("clearColorB", 0) / 255, real("clearColorA", 255) / 255};
+        w->scene->clear = {real("clearColorR", 0) / 255, real("clearColorG", 0) / 255, real("clearColorB", 0) / 255, real("clearColorA", 255) / 255};
     }
     w->consumeAllKeys = boolAttr(n, "consumeAllKeyboardEvents", false);
     w->allowIme = boolAttr(n, "allowIME", false);
@@ -500,6 +500,7 @@ void Manager::forget(Widget* w) {
     if (dndWindow == w) dndWindow = nullptr;
     if (imeWindow == w) imeWindow = nullptr;
     dndWidgets.erase(std::remove(dndWidgets.begin(), dndWidgets.end(), w), dndWidgets.end());
+    sceneOwners.erase(w);
     for (Widget* d : dndWidgets) {
         if (d->dndSource == w) d->dndSource = nullptr;
         if (d->dndTarget == w) d->dndTarget = nullptr;

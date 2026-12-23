@@ -1,5 +1,7 @@
 // SceneWidget.cpp - see SceneWidget.h.
 #include "SceneWidget.h"
+#include "DevEnv.h"
+#include "Gpu.h"
 
 #include "../engine/World.h"
 
@@ -9,35 +11,39 @@
 
 namespace scene {
 
-SceneView::ScriptBody scriptBodyOf(const PreviewBody& p) {
+// By value: a caller handing over its snapshot (std::move) has its strings and vectors moved, not copied (World does, every frame for
+// every script body).
+SceneView::ScriptBody scriptBodyOf(PreviewBody p) {
     SceneView::ScriptBody b;
     b.id = p.id;
     b.version = p.version;
     b.staticBody = p.staticBody;
-    b.mesh = p.mesh;
+    b.mesh = std::move(p.mesh);
     b.position = tr::Vec3{p.position[0], p.position[1], p.position[2]};
     b.yaw = p.yaw;
     b.rotation = tr::Quat{p.rotation[0], p.rotation[1], p.rotation[2], p.rotation[3]};
     b.scale = p.scale;
-    for (const PreviewBody::Swapset& w : p.swapsets) b.swapsets.push_back(SceneView::ScriptBody::Swapset{w.id, w.mesh});
+    b.swapsets.reserve(p.swapsets.size());
+    for (PreviewBody::Swapset& w : p.swapsets) b.swapsets.push_back(SceneView::ScriptBody::Swapset{w.id, std::move(w.mesh)});
     for (const PreviewBody::Hue& h : p.hues)
         // The renderer's hue w is its "hued" flag; the hue's own alpha is not used by the hue shaders (texel + (Hue - 0.5) x texel.a).
         b.hues.push_back(SceneView::ScriptBody::Hue{h.swapset, Vec4f{h.item[0], h.item[1], h.item[2], 1}, h.hasSkin,
                                                     Vec4f{h.skin[0], h.skin[1], h.skin[2], 1}});
-    for (const PreviewBody::Accessory& a : p.accessories) {
-        SceneView::ScriptBody::Accessory o{a.connectionPoint, a.mesh, {}};
-        for (const PreviewBody::Layer& l : a.layers)
-            o.layers.push_back(SceneView::ScriptBody::Layer{l.name, l.loop, l.start, l.weight, l.blend, l.unloaded, l.serial, l.speed, l.speedSerial,
-                                                            l.skipTo, l.skipSerial});
+    for (PreviewBody::Accessory& a : p.accessories) {
+        SceneView::ScriptBody::Accessory o{a.connectionPoint, std::move(a.mesh), {}};
+        for (PreviewBody::Layer& l : a.layers)
+            o.layers.push_back(SceneView::ScriptBody::Layer{std::move(l.name), l.loop, l.start, l.weight, l.blend, l.unloaded, l.serial, l.speed, l.speedSerial,
+                                                            l.skipTo, l.skipSerial, l.atEnd});
         b.accessories.push_back(std::move(o));
     }
-    b.animation = p.animation;
+    b.animation = std::move(p.animation);
     b.loop = p.loop;
-    for (const PreviewBody::Layer& l : p.layers)
-        b.layers.push_back(SceneView::ScriptBody::Layer{l.name, l.loop, l.start, l.weight, l.blend, l.unloaded, l.serial, l.speed, l.speedSerial,
-                                                        l.skipTo, l.skipSerial});
-    for (const PreviewBody::AttachedParticle& a : p.particles)
-        b.particles.push_back(SceneView::ScriptBody::AttachedParticle{a.handle, a.file, a.contactPoint, a.enabled});
+    b.layers.reserve(p.layers.size());
+    for (PreviewBody::Layer& l : p.layers)
+        b.layers.push_back(SceneView::ScriptBody::Layer{std::move(l.name), l.loop, l.start, l.weight, l.blend, l.unloaded, l.serial, l.speed, l.speedSerial,
+                                                        l.skipTo, l.skipSerial, l.atEnd});
+    for (PreviewBody::AttachedParticle& a : p.particles)
+        b.particles.push_back(SceneView::ScriptBody::AttachedParticle{a.handle, std::move(a.file), a.contactPoint, a.enabled});
     b.opacity = p.opacity;
     b.emissive = Vec4f{p.emissive[0], p.emissive[1], p.emissive[2], 0.0f};
     b.motionBlur = SceneView::ScriptBody::MotionBlur{p.motionBlur.serial, p.motionBlur.total, p.motionBlur.sampleRate,
@@ -45,24 +51,25 @@ SceneView::ScriptBody scriptBodyOf(const PreviewBody& p) {
     b.hideHead = p.hideHead;
     b.fullRelevance = p.fullRelevance;
     b.relevanceBuff = p.relevanceBuff;
-    for (const PreviewBody::Package& k : p.packages)
-        b.packages.push_back(SceneView::ScriptBody::Package{k.serial, k.name, k.targets, k.targetsVersion, k.start, k.starts, k.ticks, k.stopped, k.alive,
-                                                            k.markers, k.markerTotal, k.stopMs, k.velocityOverride});
+    b.packages.reserve(p.packages.size());
+    for (PreviewBody::Package& k : p.packages)
+        b.packages.push_back(SceneView::ScriptBody::Package{k.serial, std::move(k.name), std::move(k.targets), k.targetsVersion, k.start, k.starts, k.ticks, k.stopped, k.alive,
+                                                            std::move(k.markers), k.markerTotal, k.stopMs, k.velocityOverride});
     b.fadeSerial = p.fadeSerial;
     b.fadeOut = p.fadeOut;
-    b.holdSerial = p.holdSerial;
     b.castsShadow = p.castsShadow;
     b.planarShadow = p.planarShadow;
+    b.actor = p.actor;
     b.groundY = p.groundY;
     b.swimming = p.swimming;
     if (p.hasBodyHue) b.bodyHue = Vec4f{p.bodyHue[0], p.bodyHue[1], p.bodyHue[2], 1};
     b.cullingLayer = p.cullingLayer;
-    for (const PreviewBody::BoneTracker& t : p.trackers) {
+    for (PreviewBody::BoneTracker& t : p.trackers) {
         SceneView::ScriptBody::BoneTracker o;
         o.id = t.id;
         o.serial = t.serial;
-        for (const PreviewBody::BoneTracker::Entry& e : t.entries)
-            o.entries.push_back(SceneView::ScriptBody::BoneTracker::Entry{e.bone, e.connectionPoint, e.yawWeight, e.pitchWeight, e.yawAccept,
+        for (PreviewBody::BoneTracker::Entry& e : t.entries)
+            o.entries.push_back(SceneView::ScriptBody::BoneTracker::Entry{std::move(e.bone), e.connectionPoint, e.yawWeight, e.pitchWeight, e.yawAccept,
                                                                             e.pitchAccept, e.yawLimit, e.pitchLimit, e.speed, e.yawWrap, e.pitchWrap});
         o.active = t.active;
         o.stepSerial = t.stepSerial;
@@ -76,16 +83,16 @@ SceneView::ScriptBody scriptBodyOf(const PreviewBody& p) {
     return b;
 }
 
-SceneWidget::SceneWidget(SDL_GPUDevice* device, const tr::AssetLibrary& assets) : device_(device), assets_(assets) {}
+SceneWidget::SceneWidget(gpu::Device* device, const tr::AssetLibrary& assets) : device_(device), assets_(assets) {}
 
 SceneWidget::~SceneWidget() {
     view_.reset();
     renderer_.reset();
 }
 
-SDL_GPUTexture* SceneWidget::render(SDL_GPUCommandBuffer* commands, SceneSettings& settings, int width, int height, float dt) {
+gpu::Texture* SceneWidget::render(gpu::CommandBuffer* commands, SceneSettings& settings, int width, int height, float dt) {
     if (width <= 0 || height <= 0) return nullptr;
-    if (!renderer_) renderer_ = std::make_unique<Renderer>(device_);
+    if (!renderer_) renderer_ = createRenderer(device_);
     if (!view_ || bodies_ != settings.bodies) {
         // The bodies as map entities of classes 1, 2, ... at the origin (as RasaEdit's asset preview shows one model).
         view_.reset();
@@ -105,32 +112,20 @@ SDL_GPUTexture* SceneWidget::render(SDL_GPUCommandBuffer* commands, SceneSetting
         view_->showPlaceholders = false;
         view_->forwardScene = true;
         view_->gameDistances = false;
+        // OPENRASA_HIDEGROUP (diagnostic, as the world view's): skip that GPCE group's pieces; "!<group>" draws only it.
+        if (const char* hideGroup = devEnv("OPENRASA_HIDEGROUP")) view_->hiddenGroup = hideGroup;
         view_->setRegionEnvironmentMaps({});    // Env1.dds, the client's default cube
     }
     renderer_->resize(uint32_t(width), uint32_t(height));
+    // The UI scene views draw forward whatever Client.Graphics.DeferredLighting says (login.trace / tabula_rasa.10.trace: the front-end
+    // view and the character screens' mannequin with the forward shaders while the world was deferred). Without this the renderer's
+    // default (deferred) applied: their G-buffer pass ran and the 2 GB XP build kept 47 MB of deferred targets per widget.
+    renderer_->setDeferred(false);
     // The preview body (SetPreviewEntity).
     std::vector<SceneView::ScriptBody> scriptBodies;
     if (settings.hasPreview) {
         const PreviewBody& p = settings.preview;
         SceneView::ScriptBody b = scriptBodyOf(p);
-        // OPENRASA_BODYLOG=1: the preview body each time it changes.
-        static const bool log = std::getenv("OPENRASA_BODYLOG") != nullptr;
-        static uint64_t logged = 0;
-        if (log && p.version != logged) {
-            logged = p.version;
-            std::printf("[body] %llu v%llu %s at (%.2f %.2f %.2f) yaw %.3f scale %.2f, animation %s%s\n", (unsigned long long)p.id,
-                        (unsigned long long)p.version, p.mesh.c_str(), p.position[0], p.position[1], p.position[2], p.yaw, p.scale,
-                        p.animation.c_str(), p.loop ? " (loop)" : "");
-            for (const PreviewBody::Swapset& w : p.swapsets) std::printf("[body]   swapset %u: %s\n", w.id, w.mesh.c_str());
-            for (const PreviewBody::Hue& h : p.hues)
-                std::printf("[body]   hue %u: item (%.2f %.2f %.2f) skin %s(%.2f %.2f %.2f)\n", h.swapset, h.item[0], h.item[1], h.item[2],
-                            h.hasSkin ? "" : "none ", h.skin[0], h.skin[1], h.skin[2]);
-            if (p.hasBodyHue) std::printf("[body]   body hue (%.3f %.3f %.3f %.3f)\n", p.bodyHue[0], p.bodyHue[1], p.bodyHue[2], p.bodyHue[3]);
-            for (const PreviewBody::Accessory& a : p.accessories) std::printf("[body]   accessory %d: %s\n", a.connectionPoint, a.mesh.c_str());
-            for (const PreviewBody::Package& k : p.packages)
-                std::printf("[body]   package %llu: %s (%zu targets)%s\n", (unsigned long long)k.serial, k.name.c_str(), k.targets.size(),
-                            k.alive ? "" : " (released)");
-        }
         scriptBodies.push_back(std::move(b));
     }
     view_->setTextureQuality(SceneView::factoryTextureQuality.load());
@@ -223,12 +218,6 @@ SDL_GPUTexture* SceneWidget::render(SDL_GPUCommandBuffer* commands, SceneSetting
                 settings.orthoForWidth = width;
                 settings.orthoForHeight = height;
             }
-            static const bool log = std::getenv("OPENRASA_HEADLOG") != nullptr;
-            if (log)
-                std::fprintf(stderr, "[head] body %llu kind %d head (%.3f %.3f %.3f) box (%.3f %.3f %.3f)-(%.3f %.3f %.3f) camera (%.3f %.3f %.3f) "
-                             "scale %.3f ortho %.3f %.3f view %dx%d\n", (unsigned long long)settings.preview.id, kind, head.x, head.y, head.z,
-                             box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z, settings.camera[0], settings.camera[1],
-                             settings.camera[2], settings.preview.scale, settings.ortho[1], settings.ortho[3], int(width), int(height));
         }
     }
 
@@ -262,6 +251,7 @@ SDL_GPUTexture* SceneWidget::render(SDL_GPUCommandBuffer* commands, SceneSetting
     view_->advanceLights(dt);
     view_->queueDraws(Selection{});
     renderer_->record(commands);
+    complete_ = view_->modelsSettled() && (!settings.hasPreview || headDone_ == settings.headRequest);
     return renderer_->colourTarget();
 }
 

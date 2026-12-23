@@ -235,16 +235,17 @@ PyObject* wRegisterMessage(PyObject* o, PyObject* args) {
     WIDGET(o) int type;
     PyObject* cb;
     PARSE("iO:RegisterPythonMessageEvent", &type, &cb)
-    keep(w->messageHandlers, type, cb);
+    keep(*w->messageHandlers, type, cb);
     return none();
 }
 PyObject* wUnRegisterMessage(PyObject* o, PyObject* args) {
     WIDGET(o) int type = -1;
     PARSE("|i:UnRegisterPythonMessageEvent", &type)
-    for (auto it = w->messageHandlers.begin(); it != w->messageHandlers.end();) {
+    auto& handlers = *w->messageHandlers;
+    for (auto it = handlers.begin(); it != handlers.end();) {
         if (type == -1 || it->first == type) {
             Py_DECREF(it->second);
-            it = w->messageHandlers.erase(it);
+            it = handlers.erase(it);
         } else {
             ++it;
         }
@@ -273,14 +274,14 @@ PyObject* wRegisterAnim(PyObject* o, PyObject* args) {
     WIDGET(o) int type;
     PyObject* cb;
     PARSE("iO:RegisterPythonAnimEvent", &type, &cb)
-    keep(w->animHandlers, type, cb);
+    keep(*w->animHandlers, type, cb);
     return none();
 }
 PyObject* wRegisterIME(PyObject* o, PyObject* args) {
     WIDGET(o) int type;
     PyObject* cb;
     PARSE("iO:RegisterPythonIMEEvent", &type, &cb)
-    keep(w->imeHandlers, type, cb);
+    keep(*w->imeHandlers, type, cb);
     return none();
 }
 PyObject* wRegisterAny(PyObject* o, PyObject* args) {
@@ -1026,8 +1027,8 @@ PyObject* dSetTargetValid(PyObject* o, PyObject* args) {
 PyObject* dGetData(PyObject* o, PyObject* args) {
     WIDGET(o) char* name;
     PARSE("s:GetData", &name)
-    auto it = w->dndData.find(name);
-    if (it == w->dndData.end()) return none();
+    auto it = w->dndData.view().find(name);
+    if (it == w->dndData.view().end()) return none();
     unsigned long long v = 0;
     for (char16_t c : it->second) {
         if (c < u'0' || c > u'9') break;
@@ -1040,13 +1041,13 @@ PyObject* dSetData(PyObject* o, PyObject* args) {
     PY_LONG_LONG v = 0;
     PARSE("sL:SetDataID", &name, &v)
     const std::string digits = std::to_string(static_cast<unsigned long long>(v));
-    w->dndData[name] = std::u16string(digits.begin(), digits.end());
+    (*w->dndData)[name] = std::u16string(digits.begin(), digits.end());
     return none();
 }
 PyObject* dGetDataType(PyObject* o, PyObject* args) {
     WIDGET(o) if (!PyArg_ParseTuple(args, const_cast<char*>(":GetDataType"))) return nullptr;
-    auto it = w->dndData.find("type");
-    if (it == w->dndData.end()) return none();
+    auto it = w->dndData.view().find("type");
+    if (it == w->dndData.view().end()) return none();
     std::string narrow;
     for (char16_t c : it->second) narrow += char(c);
     return PyString_FromString(narrow.c_str());
@@ -1055,7 +1056,7 @@ PyObject* dSetDataType(PyObject* o, PyObject* args) {
     WIDGET(o) char* type;
     PARSE("s:GetDataType", &type)
     const std::string t = type;
-    w->dndData["type"] = std::u16string(t.begin(), t.end());
+    (*w->dndData)["type"] = std::u16string(t.begin(), t.end());
     return none();
 }
 PyObject* dGetVisualOffset(PyObject* o, PyObject*) { WIDGET(o) return Py_BuildValue(const_cast<char*>("(ii)"), w->dndOffsetX, w->dndOffsetY); }
@@ -1094,38 +1095,38 @@ bool floats(PyObject* tuple, float* out, int n) {
 PyObject* sSetupSceneView(PyObject* o, PyObject* args) {
     WIDGET(o) PyObject* info;
     PARSE("O:SetupSceneView", &info)
-    std::array<float, 3>* parts[6] = {&w->scene.dir1, &w->scene.dir1Colour, &w->scene.dir2, &w->scene.dir2Colour, &w->scene.hemiTop,
-                                      &w->scene.hemiBottom};
+    std::array<float, 3>* parts[6] = {&w->scene->dir1, &w->scene->dir1Colour, &w->scene->dir2, &w->scene->dir2Colour, &w->scene->hemiTop,
+                                      &w->scene->hemiBottom};
     if (PySequence_Check(info) && PySequence_Size(info) >= 6) {
         for (int i = 0; i < 6; ++i) {
             PyObject* part = PySequence_GetItem(info, i);
             if (part) floats(part, parts[i]->data(), 3);
             Py_XDECREF(part);
         }
-        w->scene.lights = true;
+        w->scene->lights = true;
     }
     return none();
 }
 PyObject* sSetClearColor(PyObject* o, PyObject* args) {
     WIDGET(o) int r, g, b, a;
     PARSE("(iiii):SetClearColor", &r, &g, &b, &a)
-    w->scene.clear = {r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f};
+    w->scene->clear = {r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f};
     return none();
 }
 PyObject* sSetCameraPos(PyObject* o, PyObject* args) {
     WIDGET(o) float x, y, z;
     PARSE("(fff):SetCameraPos", &x, &y, &z)
-    w->scene.camera = {x, y, z};
+    w->scene->camera = {x, y, z};
     return none();
 }
 PyObject* sAddBody(PyObject* o, PyObject* args) {
     WIDGET(o) char* name;
     PARSE("s:AddBody", &name)
-    w->scene.bodies.push_back(name);
+    w->scene->bodies.push_back(name);
     return none();
 }
 PyObject* sClearBodies(PyObject* o, PyObject*) {
-    WIDGET(o) w->scene.bodies.clear();
+    WIDGET(o) w->scene->bodies.clear();
     return none();
 }
 // SetPreviewEntity(entityId) (TRSceneView, FUN_005604d0 -> SetPreviewBody FUN_0055f500): the entity's body joins this view's scene
@@ -1133,13 +1134,13 @@ PyObject* sClearBodies(PyObject* o, PyObject*) {
 PyObject* sSetPreviewEntity(PyObject* o, PyObject* args) {
     WIDGET(o) long long id;
     PARSE("L:SetPreviewEntity", &id)
-    w->scene.previewEntity = uint64_t(id);
+    w->scene->previewEntity = uint64_t(id);
     return none();
 }
 PyObject* sClearPreviewEntity(PyObject* o, PyObject* args) {
     WIDGET(o) long long id;
     PARSE("L:ClearPreviewEntity", &id)
-    if (id == 0 || uint64_t(id) == w->scene.previewEntity) w->scene.previewEntity = 0;
+    if (id == 0 || uint64_t(id) == w->scene->previewEntity) w->scene->previewEntity = 0;
     return none();
 }
 // GetCameraDir() (0x008BA250): the view's camera orientation (camera + 0x84, a quaternion) as a D3DX matrix decomposed by FUN_004433e0:
@@ -1152,7 +1153,7 @@ PyObject* sGetCameraDir(PyObject* o, PyObject*) {
     if (w->uiid == "WorldDisplay" && w->parent == manager().root()) {
         world::cameraDir(yaw, pitch, roll);
     } else {
-        const float x = w->scene.orientation[0], y = w->scene.orientation[1], z = w->scene.orientation[2], q = w->scene.orientation[3];
+        const float x = w->scene->orientation[0], y = w->scene->orientation[1], z = w->scene->orientation[2], q = w->scene->orientation[3];
         const float m11 = 1 - 2 * (y * y + z * z), m12 = 2 * (x * y + z * q), m13 = 2 * (x * z - y * q);
         const float m22 = 1 - 2 * (x * x + z * z);
         const float m31 = 2 * (x * z + y * q), m32 = 2 * (y * z - x * q), m33 = 1 - 2 * (x * x + y * y);
@@ -1192,15 +1193,15 @@ PyObject* sUpdateCameraToHead(PyObject* o, PyObject* args) {
     if (!PyArg_ParseTuple(args, "(fff):UpdateCameraToHead", &x, &y, &z)) {
         if (PyTuple_Size(args) == 0) {
             if (Widget* w = self(o)) {
-                w->scene.headOffset = {0, 0, 0};
-                ++w->scene.headRequest;
+                w->scene->headOffset = {0, 0, 0};
+                ++w->scene->headRequest;
             }
         }
         return nullptr;
     }
     WIDGET(o)
-    w->scene.headOffset = {x, y, z};
-    ++w->scene.headRequest;
+    w->scene->headOffset = {x, y, z};
+    ++w->scene->headRequest;
     return none();
 }
 // SetOrthogonalProjection(left, right, bottom, top) (0x005608A0, "ffff:SetkOrthogonalProjection" - sic): FUN_00560240 stores the window
@@ -1209,9 +1210,9 @@ PyObject* sSetOrthogonalProjection(PyObject* o, PyObject* args) {
     float l = 0, r = 0, b = 0, t = 0;
     PARSE("ffff:SetkOrthogonalProjection", &l, &r, &b, &t)
     WIDGET(o)
-    if (w->scene.ortho != std::array<float, 4>{l, r, b, t}) w->sceneImage = nullptr;
-    w->scene.ortho = {l, r, b, t};
-    w->scene.orthographic = true;
+    if (w->scene->ortho != std::array<float, 4>{l, r, b, t}) w->sceneImage = nullptr;
+    w->scene->ortho = {l, r, b, t};
+    w->scene->orthographic = true;
     return none();
 }
 // SetOrthogonal(flag) (0x008BA330, "b:SetOrthogonal"): the view's orthographic mode (+ 0x234) set or cleared and its projection marked
@@ -1220,8 +1221,8 @@ PyObject* sSetOrthogonal(PyObject* o, PyObject* args) {
     unsigned char flag = 0;
     PARSE("b:SetOrthogonal", &flag)
     WIDGET(o)
-    if (w->scene.orthographic != (flag != 0)) w->sceneImage = nullptr;
-    w->scene.orthographic = flag != 0;
+    if (w->scene->orthographic != (flag != 0)) w->sceneImage = nullptr;
+    w->scene->orthographic = flag != 0;
     return none();
 }
 PyMethodDef sceneMethods[] = {
@@ -2497,7 +2498,11 @@ void defaultAnimEvents(Widget* w, double clockBefore, double clockAfter) {
         long& last = bitmap ? w->bitmapAnimLast : w->widgetAnimLast;
         if (elapsed == last) continue;
         last = elapsed;
-        if (!animFinished(animInfo(name), (unsigned long)before, (unsigned long)elapsed)) continue;
+        if (!w->defaultAnimInfoSet[bitmap]) {   // the names are set once, when the widget is built (Manager's loader)
+            w->defaultAnimInfo[bitmap] = animInfo(name);
+            w->defaultAnimInfoSet[bitmap] = true;
+        }
+        if (!animFinished(static_cast<const AnimInfo*>(w->defaultAnimInfo[bitmap]), (unsigned long)before, (unsigned long)elapsed)) continue;
         if (!handle) handle = newHandle();
         pendingAnimEvents.push_back({pythonOf(w), handle, name});
     }

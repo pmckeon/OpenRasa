@@ -1,4 +1,5 @@
 #include "EntityBody.h"
+#include "DevEnv.h"
 #include "Engine.h"
 #include "Audio.h"
 
@@ -41,14 +42,24 @@ namespace {
 
 struct EntityBodyObject;
 
+// The bodies' animation update, once a frame (advanceEntityBodyMarkers, where the exe's PreRender updates the animation controllers).
+// A new body's blend controller has never updated: anmPriorityBlendController's constructor (2007 0x007da4b0) leaves m_lastUpdateTime 0,
+// and its Update (retail FUN_00982e50, 2007 0x007da640) moves every blending weight by rate x (now - m_lastUpdateTime) - so the first
+// update after the body is made carries each fade the scripts started with it to its end. An animation played (or unloaded) before the
+// body's first update therefore takes its weight at once; later ones blend over their time (user report 2026-12-04: the character
+// window's new mannequin rose from its marker animation's pose for 0.25 s; retail shows it in its idle at once).
+uint64_t animationStep = 0;
+
 struct BodyState {
-    EntityBodyObject* owner = nullptr;     // the body this state belongs to (for the per-frame indices below)
+    EntityBodyObject* owner = nullptr;
+    uint64_t createdAnimationStep = 0;     // animationStep when it was made (see animationStep)     // the body this state belongs to (for the per-frame indices below)
     uint64_t version = 1;
+    bool changeQueued = false;             // its id is in changedBodyIds (taken by takeChangedEntityBodies)
     // Drawn as its map placement (sceneBodyLists): the map entity index cached for scene epoch mapEpoch (-1 none), the key it was last
     // placed with (0 = not placed), the last frame it was seen in the scene.
     long mapIndex = -1;
     uint64_t mapEpoch = 0, mapKey = 0, mapSeen = 0;
-    // The arrival hold after a map load (entityBodyArrivalHoldBegin): a new serial while held (0 none), its deadline (SDL ticks, 0 none).
+    // After a map load (entityBodyArrivalHoldBegin): its next arrival package is dropped while this is set (0 none); deadline (SDL ticks, 0 none).
     uint64_t holdSerial = 0, holdUntil = 0;
     std::string mesh, lodMesh;
     std::array<float, 3> position{0, 0, 0};
@@ -209,11 +220,6 @@ uint64_t nextTrackerSerial = 1;
 uint64_t nextFadeSerial = 1;
 uint64_t nextHoldSerial = 1;
 bool arrivalHoldPending = false;           // between BeginMapLoad and EndMapLoad
-// OPENRASA_HOLDLOG=1: logs the hold's steps (test runs).
-bool holdLog() {
-    static const bool on = [] { const char* v = std::getenv("OPENRASA_HOLDLOG"); return v && *v && *v != '0'; }();
-    return on;
-}
 uint64_t nextLayerSerial = 1;
 
 // Unloaded animations whose blend out has run its course (by the wall clock; the scene removes their weight itself).
@@ -255,7 +261,21 @@ bool registered(const EntityBodyObject* b);
 
 EntityBodyObject* body(PyObject* self) { return reinterpret_cast<EntityBodyObject*>(self); }
 BodyState& state(PyObject* self) { return *body(self)->state; }
-void changed(PyObject* self) { ++state(self).version; }
+bool createdThisStep(const BodyState& s) { return s.createdAnimationStep == animationStep; }
+// Bodies whose state changed since takeChangedEntityBodies last ran (ids, duplicates allowed): World rechecks only these for script
+// visuals instead of every static body each frame. Visuals are only ever added through calls that end in changed().
+std::vector<uint64_t>& changedBodyIds() {
+    static std::vector<uint64_t> ids;
+    return ids;
+}
+void changed(PyObject* self) {
+    BodyState& s = state(self);
+    ++s.version;
+    if (!s.changeQueued && body(self)->entityId != 0) {
+        s.changeQueued = true;
+        changedBodyIds().push_back(body(self)->entityId);
+    }
+}
 
 // FUN_00907ee0 with FUN_004f4490: the node rotation's +z axis is (2 (xz + wy), 2 (yz - xw), 1 - 2 (x^2 + y^2)); yaw = atan2(its x, its z).
 float yawOfRotation(const std::array<float, 4>& q) {
@@ -269,8 +289,12 @@ void setBodyYaw(BodyState& s, float yaw) {
     s.yaw = yawOfRotation(s.rotation);
 }
 
+// ASCII only (the archives' names are ASCII): MSVC's std::tolower takes the locale lock per character, which showed in the XP
+// build's per-frame profile (marker clocks, body snapshots).
+inline char lowerAscii(char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; }
+
 std::string lowerCase(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : s) c = lowerAscii(c);
     return s;
 }
 
@@ -561,10 +585,6 @@ PyObject* applyBodyHue(PyObject* self, const float* primary, const float* second
         s.hasSecondaryHue = true;
         s.secondaryHue = {secondary[0], secondary[1], secondary[2], secondary[3]};
     }
-    if (std::getenv("OPENRASA_BODYLOG"))
-        std::printf("[body] %s: hue %s(%.3f %.3f %.3f %.3f) secondary %s(%.3f %.3f %.3f %.3f)\n", s.mesh.c_str(), primary ? "" : "unchanged ",
-                    s.primaryHue[0], s.primaryHue[1], s.primaryHue[2], s.primaryHue[3], secondary ? "" : "unchanged ", s.secondaryHue[0],
-                    s.secondaryHue[1], s.secondaryHue[2], s.secondaryHue[3]);
     changed(self);
     Py_RETURN_NONE;
 }
@@ -642,10 +662,11 @@ PyObject* playAccessoryAnimation(PyObject* self, PyObject* args) {
     layer.loop = PyObject_IsTrue(loop) == 1;
     layer.blend = blend;
     layer.weight = weight;
-    layer.start = start;
+    layer.atEnd = start < 0.0f;
+    layer.start = layer.atEnd ? 0.0f : start;
     layer.serial = nextLayerSerial++;
     a->layers.push_back(layer);
-    if (std::getenv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu accessory %d play %s blend %.3f weight %.2f loop %d start %.2f\n", (unsigned long long)SDL_GetTicks(), connectionPoint, name.c_str(), blend, weight, int(layer.loop), start);
+    if (devEnv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu accessory %d play %s blend %.3f weight %.2f loop %d start %.2f\n", (unsigned long long)SDL_GetTicks(), connectionPoint, name.c_str(), blend, weight, int(layer.loop), start);
     changed(self);
     Py_RETURN_TRUE;
 }
@@ -672,7 +693,7 @@ PyObject* clearAccessoryAnimation(PyObject* self, PyObject* args) {
         }
     a->layers.erase(std::remove_if(a->layers.begin(), a->layers.end(), [](const scene::PreviewBody::Layer& l) { return l.unloaded && l.blend <= 0; }),
                     a->layers.end());
-    if (std::getenv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu accessory %d clear %s blend %.3f\n", (unsigned long long)SDL_GetTicks(), connectionPoint, a->current.c_str(), blend);
+    if (devEnv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu accessory %d clear %s blend %.3f\n", (unsigned long long)SDL_GetTicks(), connectionPoint, a->current.c_str(), blend);
     a->current.clear();
     changed(self);
     Py_RETURN_NONE;
@@ -686,17 +707,26 @@ PyObject* initWearables(PyObject* self, PyObject*) {
     Py_RETURN_NONE;
 }
 
-PyObject* getAnimationLength(PyObject*, PyObject* args) {
-    const char* name;
-    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
-    tr::Bytes data;
+// An animation file's length (seconds), read once a file: GetAnimationLength, SkipAnimationTo and every PlayAnimation's marker clock
+// read and parsed the whole .anm each call - on the XP VM objectanimationmgr._GetAnimationInfo (each object animation's end) and
+// characteranimationmgr.UpdateAnimations took 15 - 40 ms a call, a stutter every few seconds (2026-11-25). 0 when it cannot be read.
+float animationFileDuration(const std::string& file) {
+    static std::map<std::string, float> durations;
+    const std::string key = lowerCase(file);
+    if (const auto it = durations.find(key); it != durations.end()) return it->second;
     float seconds = 0.0f;
+    tr::Bytes data;
     try {
-        if (assets().tryRead(animationFile(name), data)) seconds = tr::readAnimation(data).duration;
+        if (assets().tryRead(file, data)) seconds = tr::readAnimation(data).duration;
     } catch (const std::exception&) {
         seconds = 0.0f;
     }
-    return PyFloat_FromDouble(seconds);
+    return durations[key] = seconds;
+}
+PyObject* getAnimationLength(PyObject*, PyObject* args) {
+    const char* name;
+    if (!PyArg_ParseTuple(args, "s", &name)) return nullptr;
+    return PyFloat_FromDouble(animationFileDuration(animationFile(name)));
 }
 
 PyObject* getAnimationMarkers(PyObject* self, PyObject* args) {
@@ -726,11 +756,7 @@ void startMarkerClock(BodyState& s, const std::string& key, const std::string& n
     c.loop = loop;
     c.start = start;
     tr::Bytes data;
-    try {
-        if (assets().tryRead(name, data)) c.duration = tr::readAnimation(data).duration;
-    } catch (const std::exception&) {
-        c.duration = 0;
-    }
+    c.duration = animationFileDuration(name);
     const auto file = s.markerFiles.find(key);
     if (file != s.markerFiles.end() && assets().tryRead(file->second, data)) {
         try {
@@ -742,6 +768,7 @@ void startMarkerClock(BodyState& s, const std::string& key, const std::string& n
         } catch (const std::exception&) {
         }
     }
+    if (start < 0.0f) c.start = c.duration;   // the last frame (Layer::atEnd)
     s.clocks[key] = std::move(c);
     bodyIndex().clocks.insert(s.owner);
 }
@@ -796,13 +823,15 @@ PyObject* playAnimation(PyObject* self, PyObject* args, const char* method) {
         scene::PreviewBody::Layer layer;
         layer.name = name;
         layer.loop = loop;
-        layer.blend = float(number(1, 0));
+        layer.blend = createdThisStep(s) ? 0.0f : float(number(1, 0));
         layer.weight = float(number(2, 1));
-        layer.start = float(number(4, 0));
+        const float start = float(number(4, 0));
+        layer.atEnd = start < 0.0f;          // the last frame (see Layer::atEnd)
+        layer.start = layer.atEnd ? 0.0f : start;
         layer.serial = nextLayerSerial++;
         s.layers.push_back(layer);
-        startMarkerClock(s, key, name, loop, layer.start);
-        if (std::getenv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu play %s blend %.3f weight %.2f loop %d start %.2f\n", (unsigned long long)SDL_GetTicks(), name.c_str(), layer.blend, layer.weight, int(loop), layer.start);
+        startMarkerClock(s, key, name, loop, start);
+        if (devEnv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu play %s blend %.3f weight %.2f loop %d start %.2f\n", (unsigned long long)SDL_GetTicks(), name.c_str(), layer.blend, layer.weight, int(loop), layer.start);
         s.animation = name;
         s.loop = loop;
         changed(self);
@@ -881,10 +910,10 @@ PyObject* unloadAnimation(PyObject* self, PyObject* args) {
     for (scene::PreviewBody::Layer& l : s.layers)
         if (lowerCase(l.name) == key && !l.unloaded) {
             l.unloaded = true;
-            l.blend = blend;
+            l.blend = createdThisStep(s) ? 0.0f : blend;
             l.serial = nextLayerSerial++;
             l.unloadedAt = SDL_GetTicks();
-            if (std::getenv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu unload %s blend %.3f\n", (unsigned long long)SDL_GetTicks(), l.name.c_str(), blend);
+            if (devEnv("OPENRASA_ANIMLOG")) std::printf("[anim] %llu unload %s blend %.3f\n", (unsigned long long)SDL_GetTicks(), l.name.c_str(), blend);
             found = true;
         }
     if (found) {
@@ -953,7 +982,7 @@ PyObject* packageStop(PyObject* self, PyObject* args) {
     BodyState* owner = nullptr;
     if (scene::PreviewBody::Package* k = packageOf(reinterpret_cast<PackageObject*>(self), &owner))
         if (!k->stopped) {
-            if (std::getenv("OPENRASA_PKGLOG"))
+            if (devEnv("OPENRASA_PKGLOG"))
                 std::printf("[pkg] %llu Stop(%d) %s\n", (unsigned long long)SDL_GetTicks(), ms, k->name.c_str());
             k->stopped = true;
             k->stopMs = ms;
@@ -1041,7 +1070,7 @@ PyObject* attachPackage(PyObject* self, const char* package, PyObject* a, PyObje
     if (!targetIds(a, true, k.targets, "arg 2") || !targetIds(b, false, k.targets, "arg 3")) return nullptr;
     // OPENRASA_PKGTEST=<package>[,miss] (test runs): a weapon's resolve package (a name containing "_resolve") is replaced by that
     // package aimed at the bodies within 100 m of this one, nearest first (hits, or misses with ",miss").
-    if (const char* test = std::getenv("OPENRASA_PKGTEST"); test && *test && std::strstr(package, "_resolve")) {
+    if (const char* test = devEnv("OPENRASA_PKGTEST"); test && *test && std::strstr(package, "_resolve")) {
         std::string spec = test;
         const bool miss = spec.size() > 5 && spec.compare(spec.size() - 5, 5, ",miss") == 0;
         k.name = miss ? spec.substr(0, spec.size() - 5) : spec;
@@ -1067,9 +1096,16 @@ PyObject* attachPackage(PyObject* self, const char* package, PyObject* a, PyObje
     s.packages.erase(std::remove_if(s.packages.begin(), s.packages.end(),
                                     [&](const scene::PreviewBody::Package& p) { return !p.alive && now - p.deadAt > 2000; }),
                      s.packages.end());
-    s.packages.push_back(k);
-    changed(self);
-    if (std::getenv("OPENRASA_PKGLOG")) {
+    // After a map load the retail client never shows the player's arrival effect (EntityBody.h): that package is not played.
+    const bool dropped = s.holdSerial != 0 && std::strstr(package, "_arrival") != nullptr;
+    if (dropped) {
+        s.holdSerial = 0;
+        s.holdUntil = 0;
+    } else {
+        s.packages.push_back(k);
+        changed(self);
+    }
+    if (devEnv("OPENRASA_PKGLOG")) {
         PyObject* ra = a ? PyObject_Repr(a) : nullptr;
         PyObject* rb = b ? PyObject_Repr(b) : nullptr;
         std::printf("[pkg] %llu entity %llu %s %s hits %s misses %s\n", (unsigned long long)now, (unsigned long long)body(self)->entityId, how,
@@ -1077,9 +1113,6 @@ PyObject* attachPackage(PyObject* self, const char* package, PyObject* a, PyObje
         Py_XDECREF(ra);
         Py_XDECREF(rb);
     }
-    if (holdLog() && s.holdSerial != 0)
-        std::fprintf(stderr, "[hold] entity %llu AttachFXPackage %s t %llu\n", (unsigned long long)body(self)->entityId, package,
-                     (unsigned long long)now);
     PackageObject* p = PyObject_New(PackageObject, &packageType);
     if (!p) return nullptr;
     p->entityId = body(self)->entityId;
@@ -1220,7 +1253,7 @@ BodyState::Tracker* findTracker(BodyState& s, int32_t id) {
 }
 // FUN_00555640: into the manager unless there already, and no longer leaving it.
 void syncTracker(BodyState::Tracker& t) {
-    if (std::getenv("OPENRASA_BONETRACKLOG") && !t.inManager) std::printf("[bonetracker] %d synced\n", t.data.id);
+    if (devEnv("OPENRASA_BONETRACKLOG") && !t.inManager) std::printf("[bonetracker] %d synced\n", t.data.id);
     t.releasing = false;
     t.inManager = true;
 }
@@ -1276,7 +1309,7 @@ PyObject* addBoneTracker(PyObject* self, PyObject* args) {
         e.pitchWrap = double(e.pitchLimit) >= 3.1415927410125732 && e.pitchWeight >= 1.0f;
         data.entries.push_back(e);
     }
-    if (std::getenv("OPENRASA_BONETRACKLOG")) std::printf("[bonetracker] %llu AddBoneTracker %d (%d entries)\n", body(self)->entityId, id, int(data.entries.size()));
+    if (devEnv("OPENRASA_BONETRACKLOG")) std::printf("[bonetracker] %llu AddBoneTracker %d (%d entries)\n", body(self)->entityId, id, int(data.entries.size()));
     if (!findTracker(s, id)) {
         BodyState::Tracker t;
         data.serial = nextTrackerSerial++;
@@ -1291,7 +1324,7 @@ PyObject* removeBoneTracker(PyObject* self, PyObject* args) {
     int id;
     if (!PyArg_ParseTuple(args, "i", &id)) return nullptr;
     BodyState& s = state(self);
-    if (std::getenv("OPENRASA_BONETRACKLOG")) std::printf("[bonetracker] %llu RemoveBoneTracker %d\n", body(self)->entityId, id);
+    if (devEnv("OPENRASA_BONETRACKLOG")) std::printf("[bonetracker] %llu RemoveBoneTracker %d\n", body(self)->entityId, id);
     if (BodyState::Tracker* t = findTracker(s, id)) {
         t->removed = true;
         t->releasing = true;
@@ -2042,14 +2075,7 @@ PyObject* unpauseAnimations(PyObject* self, PyObject*) {
 // SkipAnimationTo(name, offset) (FUN_004fdea0 -> FUN_007e84a0 -> FUN_005f5860 with the offset): the playing animation of that name (none:
 // False) jumps to time `offset` (seconds) - looping ones wrapped by its length, others clamped to 0 .. length (at its end when + 0xe9) -
 // and its reference becomes now - offset / speed; True.
-float animationLength(const std::string& name) {
-    tr::Bytes data;
-    try {
-        if (assets().tryRead(animationFile(name.c_str()), data)) return tr::readAnimation(data).duration;
-    } catch (const std::exception&) {
-    }
-    return 0.0f;
-}
+float animationLength(const std::string& name) { return animationFileDuration(animationFile(name.c_str())); }
 PyObject* skipAnimationTo(PyObject* self, PyObject* args) {
     const char* name = nullptr;
     float offset = 0;
@@ -2059,7 +2085,8 @@ PyObject* skipAnimationTo(PyObject* self, PyObject* args) {
     for (scene::PreviewBody::Layer& l : s.layers)
         if (lowerCase(l.name) == key && !l.unloaded) {
             const float length = animationLength(name);
-            float t = offset;
+            // With anmAnim + 0xe9 set (Layer::atEnd) SetAnimTime takes the length whatever the offset (0x005f5860).
+            float t = l.atEnd ? length : offset;
             if (l.loop) {
                 if (length > 0.0f) {
                     t = std::fmod(t, length);
@@ -2068,7 +2095,7 @@ PyObject* skipAnimationTo(PyObject* self, PyObject* args) {
             } else {
                 t = t < 0.0f ? 0.0f : (t <= length ? t : length);
             }
-            l.skipTo = t;
+            l.skipTo = l.atEnd ? 0.0f : t;   // SceneView adds the length for atEnd layers
             l.skipSerial = nextLayerSerial++;
             const auto c = s.clocks.find(key);
             if (c != s.clocks.end()) {
@@ -2185,9 +2212,12 @@ PyObject* getRelevance(PyObject* self, PyObject*) {
 }
 // IsLoading() (0x00501210): + 0x3d - the body's model still loading. OpenRasa's bodies are never waiting.
 PyObject* isLoading(PyObject*, PyObject*) { Py_RETURN_FALSE; }
-// TickleCullingShape() (FUN_005030f0): the gfx body's bounds made again from its pieces (FUN_005e3200, vtable + 0x54). OpenRasa's bounds
-// come from the model each frame: nothing to do.
-PyObject* tickleCullingShape(PyObject*, PyObject*) { Py_RETURN_NONE; }
+// TickleCullingShape() (FUN_005030f0; 2007 0x008e7340): the gfx body marked dirty and every piece's culling shape built again (the dirty bit
+// + 0xd0 bit 0, then vtable + 0x54) - skinned pieces from the skeleton's current pose; queued while the body loads. No shipped script calls it.
+PyObject* tickleCullingShape(PyObject* self, PyObject*) {
+    world::tickleCullingShape(body(self)->entityId);
+    Py_RETURN_NONE;
+}
 // SetCollisionTriggerCallback(callable or None) (FUN_00503bd0) / ClearCollisionTriggerCallback (0x00503cb0): + 0x130 (None clears; a
 // non-callable -> RuntimeError "Object passed in as callback is not callable."). Called on trigger contacts, which OpenRasa's collision
 // manager does not produce (slot 15 NOT done).
@@ -2393,6 +2423,7 @@ PyObject* createBody(PyObject*, PyObject* args) {
     if (!b) return nullptr;
     b->entityId = entityId;
     b->state = new BodyState();
+    b->state->createdAnimationStep = animationStep;
     if (PyTuple_GET_SIZE(args) >= 2 && PyString_Check(PyTuple_GET_ITEM(args, 1))) b->state->mesh = PyString_AS_STRING(PyTuple_GET_ITEM(args, 1));
     if (PyTuple_GET_SIZE(args) >= 3 && PyString_Check(PyTuple_GET_ITEM(args, 2))) b->state->lodMesh = PyString_AS_STRING(PyTuple_GET_ITEM(args, 2));
     // Client.Graphics.GeometryQuality other than "High" sets render settings bit 15 (FUN_004cd8c0, the Graphics observer FUN_00539b50);
@@ -2408,6 +2439,10 @@ PyObject* createBody(PyObject*, PyObject* args) {
     b->state->owner = b;
     if (!staticMode) bodyIndex().dynamic.insert(b);
     registry()[entityId] = b;      // a later body of the same entity takes its place
+    if (!b->state->changeQueued) {
+        b->state->changeQueued = true;
+        changedBodyIds().push_back(entityId);
+    }
     if (staticMode) staticChanges.push_back(entityId);
     return reinterpret_cast<PyObject*>(b);
 }
@@ -2761,6 +2796,11 @@ void setEntityBodyWaterBody(uint64_t id) {
     if (it != registry().end()) it->second->state->waterBody = true;
 }
 
+bool entityBodyWaterBody(uint64_t id) {
+    const auto it = registry().find(id);
+    return id != 0 && it != registry().end() && it->second->state->waterBody;
+}
+
 bool entityBodyCollision(uint64_t id, BodyCollision& out) {
     const auto it = registry().find(id);
     if (id == 0 || it == registry().end()) return false;
@@ -2999,6 +3039,7 @@ void setEntityBodyMethodCaller(void (*call)(uint64_t entity, const char* method,
 // MarkerListener schedules the scripts' OnMarker_* (FUN_00503d40, AddMethodCall with delay 0 = the next run). Playing backwards (a
 // negative scale) fires nothing here (the exe walks the events the other way - NOT reproduced).
 void advanceEntityBodyMarkers() {
+    ++animationStep;
     const double now = clockSeconds();
     auto& active = bodyIndex().clocks;
     for (auto bi = active.begin(); bi != active.end();) {
@@ -3014,10 +3055,14 @@ void advanceEntityBodyMarkers() {
         for (auto it = s.clocks.begin(); it != s.clocks.end();) {
             const std::string& key = it->first;
             // key is lower case already: compared without making a lower-case copy of every layer's name (per clock, per frame).
-            const bool playing = std::any_of(s.layers.begin(), s.layers.end(), [&](const scene::PreviewBody::Layer& l) {
-                return l.name.size() == key.size() &&
-                       std::equal(l.name.begin(), l.name.end(), key.begin(), [](char x, char y) { return std::tolower(uint8_t(x)) == y; });
-            });
+            const auto sameKey = [&](const std::string& n) {
+                return n.size() == key.size() && std::equal(n.begin(), n.end(), key.begin(), [](char x, char y) { return lowerAscii(x) == y; });
+            };
+            // The model's embedded animations play for as long as the body has its mesh (see entityBodySnapshot).
+            const std::vector<EmbeddedAnimation>& embedded = embeddedAnimations(s.mesh);
+            const bool playing =
+                std::any_of(s.layers.begin(), s.layers.end(), [&](const scene::PreviewBody::Layer& l) { return sameKey(l.name); }) ||
+                std::any_of(embedded.begin(), embedded.end(), [&](const EmbeddedAnimation& e) { return sameKey(e.name); });
             if (!playing) {
                 it = s.clocks.erase(it);
                 continue;
@@ -3039,7 +3084,7 @@ void advanceEntityBodyMarkers() {
                 for (const auto& [type, at] : c.markers) {
                     const bool crossed = wrapped ? (at >= c.prevTime || at < time) : (at >= c.prevTime && at < time);
                     if (!crossed) continue;
-                    static const bool markerLog = std::getenv("OPENRASA_MARKERLOG") != nullptr;
+                    static const bool markerLog = devEnv("OPENRASA_MARKERLOG") != nullptr;
                     if (markerLog)
                         std::printf("[marker] %llu body %llu marker %d on %s (%zu packages)\n", (unsigned long long)SDL_GetTicks(),
                                     (unsigned long long)id, type, key.c_str(), s.packages.size());
@@ -3062,7 +3107,7 @@ void advanceEntityBodyMarkers() {
                         default: break;
                     }
                     if (method) {
-                        if (std::getenv("OPENRASA_ANIMLOG"))
+                        if (devEnv("OPENRASA_ANIMLOG"))
                             std::printf("[anim] %llu marker %d %s on %s\n", (unsigned long long)SDL_GetTicks(), type, method, key.c_str());
                         methodCaller(id, method, PyTuple_New(0), 0);
                     }
@@ -3088,6 +3133,15 @@ std::vector<uint64_t> entityBodiesInScene() {
 
 // A static body the scripts gave something the map placement cannot show: a special-FX package (usable.py AttachStateSFX), an animation
 // (objectanimationmgr's state animations), accessories or attached particle systems.
+void takeChangedEntityBodies(std::vector<uint64_t>& out) {
+    out.clear();
+    out.swap(changedBodyIds());
+    for (uint64_t id : out) {
+        const auto it = registry().find(id);
+        if (it != registry().end()) it->second->state->changeQueued = false;
+    }
+}
+
 bool entityBodyHasScriptVisuals(uint64_t id) {
     const auto it = registry().find(id);
     if (id == 0 || it == registry().end()) return false;
@@ -3119,9 +3173,24 @@ bool entityBodySnapshot(uint64_t id, scene::PreviewBody& out) {
     {
         const std::vector<EmbeddedAnimation>& embedded = embeddedAnimations(s.mesh);
         std::vector<scene::PreviewBody::Layer> first;
+        auto sameName = [](const std::string& x, const std::string& y) {   // ignoring case, without lower-case copies (every body, every frame)
+            return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [](char p, char q) { return lowerAscii(p) == lowerAscii(q); });
+        };
         for (size_t i = 0; i < embedded.size(); ++i) {
-            const std::string key = lowerCase(embedded[i].name);
-            if (std::any_of(s.layers.begin(), s.layers.end(), [&](const scene::PreviewBody::Layer& l) { return lowerCase(l.name) == key; })) continue;
+            const std::string& key = embedded[i].name;
+            if (std::any_of(s.layers.begin(), s.layers.end(), [&](const scene::PreviewBody::Layer& l) { return sameName(l.name, key); })) continue;
+            // Its markers reach the body's packages (PlayEmbeddedAnimations passes the "anim" value's marker asset to BlendAnimationIn,
+            // on the SceneBody's one animation controller, which the packages attached at map load already listen to - it survives the
+            // placeholder -> model swap). E.g. the extraction chair's laser (prop_hum_m_extraction_chair_v01.pkg, PFXA on Windup1, the
+            // .mkr's markers at 0 and 41.999 s of its 42 s loop). The clock starts with this first snapshot, as the scene's layer does.
+            if (!embedded[i].markers.empty()) {
+                BodyState& m = *it->second->state;
+                const std::string lower = lowerCase(key);
+                if (m.clocks.find(lower) == m.clocks.end()) {
+                    if (m.markerFiles.find(lower) == m.markerFiles.end()) m.markerFiles[lower] = embedded[i].markers;
+                    startMarkerClock(m, lower, key, true, 0.0f);
+                }
+            }
             scene::PreviewBody::Layer l;
             l.name = embedded[i].name;
             l.loop = true;
@@ -3135,7 +3204,6 @@ bool entityBodySnapshot(uint64_t id, scene::PreviewBody& out) {
     out.inWorld = s.inWorld;
     out.fadeSerial = s.fadeSerial;
     out.fadeOut = s.fadingOut;
-    out.holdSerial = s.holdSerial;
     out.castsShadow = s.castsShadow;
     if (s.isStatic) {
         // A static body is placed by its record (StaticBodySetTransform); its hue1 applies unless (0, 0, 0, 255) (PostLoad FUN_00511370).
@@ -3153,6 +3221,7 @@ bool entityBodySnapshot(uint64_t id, scene::PreviewBody& out) {
     // EntityBodyBase + 0x74 (the base constructor's (0, 1, 0), DAT_00d08ab0; SetGroundNormal - EntityBody vtable slot 6, 0x00501800 - is
     // virtual and no caller was found: UNVERIFIED that nothing changes it, so it stays up).
     out.planarShadow = s.planarShadow;
+    out.actor = s.actor;
     out.groundY = s.moving ? s.ground : 0.0f;
     out.swimming = s.movement && reinterpret_cast<ControllerObject*>(s.movement)->stateMachine &&
                    reinterpret_cast<StateMachineObject*>(reinterpret_cast<ControllerObject*>(s.movement)->stateMachine)->state == 3;
@@ -3227,10 +3296,9 @@ void entityBodySyncBoneTrackerToFacing(uint64_t id, int32_t tracker, float yaw, 
 }
 
 
-// The arrival hold after a map load (see EntityBody.h): an OpenRasa fix, not the exe's behaviour.
+// The arrival after a map load (see EntityBody.h): retail's outcome, the arrival package dropped.
 void entityBodyArrivalHoldBegin() {
     arrivalHoldPending = true;
-    if (holdLog()) std::fprintf(stderr, "[hold] begin (map load) t %llu\n", (unsigned long long)SDL_GetTicks());
 }
 void entityBodyArrivalHoldTarget(uint64_t id) {
     const auto it = registry().find(id);
@@ -3241,12 +3309,9 @@ void entityBodyArrivalHoldTarget(uint64_t id) {
     s.holdUntil = 0;
     bodyIndex().holds.insert(it->second);
     ++s.version;
-    if (holdLog()) std::fprintf(stderr, "[hold] entity %llu held, serial %llu t %llu\n", (unsigned long long)id, (unsigned long long)s.holdSerial,
-                                (unsigned long long)SDL_GetTicks());
 }
 void entityBodyArrivalHoldEnd() {
     arrivalHoldPending = false;
-    if (holdLog()) std::fprintf(stderr, "[hold] end of the map load t %llu\n", (unsigned long long)SDL_GetTicks());
     const uint64_t deadline = SDL_GetTicks() + 10000;
     for (EntityBodyObject* b : bodyIndex().holds)
         if (registered(b) && b->state->holdSerial != 0 && b->state->holdUntil == 0) b->state->holdUntil = deadline;
@@ -3292,7 +3357,6 @@ void advanceEntityBodyArrivalHold() {
             s.holdSerial = 0;
             s.holdUntil = 0;
             ++s.version;
-            if (holdLog()) std::fprintf(stderr, "[hold] entity %llu deadline passed t %llu\n", (unsigned long long)id, (unsigned long long)now);
         }
     }
 }

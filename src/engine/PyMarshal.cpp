@@ -752,8 +752,9 @@ bool marshalSelfTest() {
             std::fprintf(stderr, "[engine] marshal self-test: the writer refused a value it writes\n");
             ok = false;
         } else {
+            // 1e40 as this Python 2.4 prints it: three exponent digits (1e+040) - on Windows and Linux alike.
             ok &= expectRepr("writer round trip", out,
-                             "(0, 12, -1, 300, 70000, 0L, 5000000000L, 0.0, 1.0, 0.5, 1e+40, '', 'ab', [None], {'k': None}, True)");
+                             "(0, 12, -1, 300, 70000, 0L, 5000000000L, 0.0, 1.0, 0.5, 1e+040, '', 'ab', [None], {'k': None}, True)");
             const std::vector<uint8_t> head = {'O', 0x8D, 16, 0x10, 0x1C, 0x1D, 0xFF, 0x1E, 0x2C, 0x01, 0x1F};
             if (out.size() < head.size() || !std::equal(head.begin(), head.end(), out.begin())) {
                 std::fprintf(stderr, "[engine] marshal self-test: the writer's int forms differ\n");

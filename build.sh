@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds OpenRasa (release) on Linux.
-#   ./build.sh            builds out/build/release/OpenRasa
-#   ./build.sh package    also makes out/build/release/package/OpenRasa-<version>-linux-x86_64.tar.gz
+# Builds OpenRasa (release) on Linux or macOS.
+#   ./build.sh            builds out/build/release/OpenRasa (macOS: out/build/release/OpenRasa.app)
+#   ./build.sh package    also makes out/build/release/package/OpenRasa-<version>-linux-x86_64.tar.gz (macOS: -macos-arm64.tar.gz)
+# macOS needs Xcode's command line tools and, from Homebrew: cmake ninja pkg-config autoconf autoconf-archive automake libtool.
 # Needs a C++20 compiler, CMake 3.21 or newer, Ninja and the development packages SDL3 builds against (the script lists them
 # when something is missing). vcpkg: $VCPKG_ROOT if set, else a vcpkg on PATH, else it is cloned into out/vcpkg.
 # The first build compiles every library through vcpkg (about 20 minutes).
@@ -10,14 +11,19 @@ cd "$(dirname "$(readlink -f "$0")")"
 
 fail() { echo; echo "Build FAILED: $*" >&2; exit 1; }
 
+# Homebrew's libtool installs libtoolize as glibtoolize (macOS has its own, unrelated libtool).
+libtoolize=libtoolize
+[ "$(uname -s)" = "Darwin" ] && libtoolize=glibtoolize
 missing=()
-for tool in cmake ninja c++ git curl zip unzip tar pkg-config python3 autoconf automake libtoolize bison flex make; do
+for tool in cmake ninja c++ git curl zip unzip tar pkg-config python3 autoconf automake "$libtoolize" bison flex make; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [ ${#missing[@]} -gt 0 ]; then
     # The build tools vcpkg needs plus the libraries SDL3 builds against, per package manager (the same lists as README.md;
     # SDL's own lists: https://github.com/libsdl-org/SDL/blob/main/docs/README-linux.md). Only the apt list is tested.
-    if command -v apt-get >/dev/null 2>&1; then
+    if [ "$(uname -s)" = "Darwin" ]; then
+        install="xcode-select --install; brew install cmake ninja pkg-config autoconf autoconf-archive automake libtool"
+    elif command -v apt-get >/dev/null 2>&1; then
         install="sudo apt install build-essential cmake ninja-build git curl zip unzip tar pkg-config autoconf autoconf-archive automake libtool python3 python3-venv python3-pip nasm bison flex autopoint gettext libltdl-dev perl libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl1-mesa-dev libgl1-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libibus-1.0-dev libvulkan-dev mesa-vulkan-drivers"
     elif command -v dnf >/dev/null 2>&1; then
         install="sudo dnf install gcc gcc-c++ make cmake ninja-build git curl zip unzip tar pkgconf-pkg-config autoconf autoconf-archive automake libtool python3 python3-pip nasm bison flex gettext-devel libtool-ltdl-devel perl alsa-lib-devel pulseaudio-libs-devel libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXi-devel libXScrnSaver-devel libXtst-devel libxkbcommon-devel wayland-devel wayland-protocols-devel mesa-libEGL-devel mesa-libGL-devel libdrm-devel mesa-libgbm-devel systemd-devel dbus-devel ibus-devel vulkan-devel"
@@ -42,7 +48,7 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 
 cmake_version=$(cmake --version | head -n1 | awk '{print $3}')
-if [ "$(printf '%s\n3.21\n' "$cmake_version" | sort -V | head -n1)" != "3.21" ]; then
+if ! awk -v v="$cmake_version" 'BEGIN { split(v, p, "."); exit !(p[1] > 3 || (p[1] == 3 && p[2] >= 21)) }'; then
     fail "CMake $cmake_version is too old (3.21 or newer needed: the presets). Newer builds: https://cmake.org/download/ or 'pip install cmake'"
 fi
 
@@ -69,6 +75,6 @@ if [ "${1:-}" = "package" ]; then
 fi
 
 echo
-echo "Done: out/build/release/OpenRasa"
+if [ "$(uname -s)" = "Darwin" ]; then echo "Done: out/build/release/OpenRasa.app"; else echo "Done: out/build/release/OpenRasa"; fi
 [ "${1:-}" = "package" ] && echo "Package: out/build/release/package/"
 exit 0

@@ -58,6 +58,8 @@ bool entityBodySnapshot(uint64_t id, scene::PreviewBody& out);
 // AddToWorld (World::AddToWorld FUN_00543940 registers it unless its culling layer is 6), in entity id order.
 std::vector<uint64_t> entityBodiesInScene();
 bool entityBodyHasScriptVisuals(uint64_t id);   // a static body with packages / animations / accessories / particles
+// The ids of bodies registered or changed since the last call (duplicates possible); script visuals are only added by such changes.
+void takeChangedEntityBodies(std::vector<uint64_t>& out);
 
 // The movement controller's view of a body: its place (yaw as the body's: faces (-sin r, 0, -cos r)), changed without a new version
 // (the scene follows the place every frame), its move rates by index (0 stopped, 1 walk, 2 run) and the speed it moves at now.
@@ -123,22 +125,23 @@ struct MovementControllerHooks {
 void setMovementControllerHooks(const MovementControllerHooks& hooks);
 // World.InitWaterBody(body) (0x00546680): body + 0xd0 |= 2 (no reader found).
 void setEntityBodyWaterBody(uint64_t id);
+bool entityBodyWaterBody(uint64_t id);           // + 0xd0 bit 1 (FUN_00510c00 gives such a body no walkable-surface pick)
 bool entityBodyMoving(uint64_t id);              // RegisterAsMovingEntity was called (the body has a movement controller)
 uint32_t entityBodyBaseFlags(uint64_t id);       // EntityBodyBase + 0x2c (0x4000 IsManifestation)
 float entityBodySlowTurnRate(uint64_t id);       // RegisterAsMovingEntity / SetTurnRates' slow rate, degrees a second
 
-// The teleport arrival after a map load (OpenRasa's FIX of an original-client bug). wonkavator.OnExitState asks for the arrival effect
-// (Recv_TeleportArrival(500, 0, 1) -> teleport_default_arrival.pkg), but the retail client never shows it: the script drops the package's
-// handle while its asset is still loading, which destroys the package and cancels the load (RasaEdit CLAUDE.md, "Teleport arrival effect
-// after a map load"). OpenRasa plays it, and so that the player does not appear, vanish and reappear, the manifestation's body is held
-// hidden from the map load until a package with an opacity curve on the body (AOPC) starts on it - as the pre-teleport effect hides the
-// player before a same-map arrival. BeginMapLoad starts the hold for the manifestation set or added to the world during the load;
-// EndMapLoad gives it a deadline (10 s, the pre package's own hold), after which it is dropped if no such package came.
+// The teleport arrival after a map load, as retail: wonkavator.OnExitState asks for the arrival effect (Recv_TeleportArrival(500, 0, 1) ->
+// teleport_default_arrival.pkg), but the retail client never shows it: the script drops the package's handle while its asset is still
+// loading, which destroys the package and cancels the load (RasaEdit CLAUDE.md, "Teleport arrival effect after a map load"). OpenRasa
+// does not model asset loading, so it drops that package itself: BeginMapLoad marks the manifestation set or added to the world during
+// the load, and its next package named *_arrival* is not played - the player just fades in (AddToWorld's fade). EndMapLoad gives the
+// mark a 10 s deadline. Same-map teleports (no map load) keep their arrival. (OpenRasa f2575b0 played it, the player held hidden until
+// it; the user chose retail's spawn, 2026-11-23.)
 void entityBodyArrivalHoldBegin();               // BeginMapLoad
 void entityBodyArrivalHoldTarget(uint64_t id);   // SetCurrentManifestationId / the manifestation's AddToWorld during the load
 void entityBodyArrivalHoldEnd();                 // EndMapLoad
 void advanceEntityBodyDecorationSnaps();         // each frame: AttachToEntity snaps waiting for the bodies' models
-void advanceEntityBodyArrivalHold();             // each frame: drops a hold past its deadline
+void advanceEntityBodyArrivalHold();             // each frame: drops a mark past its deadline
 
 // Static bodies (gamemap.py _LoadEntities3 creates every map entity between SetStaticMode(True) and SetStaticMode(False)). In static mode
 // CreateBody (0x005126D0 -> FUN_00511da0) makes the EntityBody (body + 0x2c bit 2) with an empty SceneBody and a load record in the

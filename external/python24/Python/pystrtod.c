@@ -197,6 +197,12 @@ PyOS_ascii_formatd(char       *buffer,
 /* 	g_return_val_if_fail (format[0] == '%', NULL); */
 /* 	g_return_val_if_fail (strpbrk (format + 1, "'l%") == NULL, NULL); */
 
+	/* OpenRasa: the client's python24.dll formats through msvcr71, which prints a negative zero without its sign in every format
+	   (Python 2.4 MSC v.1310: '%.5f' % -0.0 == '0.00000', repr(-0.0) == '0.0'; checked 2026-12-07); the modern C runtimes keep
+	   it ('-0.00000' in the Debug Tracker's Facing Y). */
+	if (d == 0.0)
+		d = fabs(d);
+
 	format_char = format[strlen(format) - 1];
 
 /* 	g_return_val_if_fail (format_char == 'e' || format_char == 'E' || */
@@ -217,6 +223,35 @@ PyOS_ascii_formatd(char       *buffer,
 
 
 	PyOS_snprintf(buffer, buf_len, format, d);
+
+	/* OpenRasa: msvcr71 writes the exponent with at least three digits ('1e-005', '2.000000E+000'), the modern C runtimes with
+	   two; padded back, a field width keeping its size (a space taken from the padding). */
+	{
+		char *e = strpbrk(buffer, "eE");
+		if (e && (e[1] == '+' || e[1] == '-')) {
+			char *digits = e + 2;
+			int n = 0;
+			while (isdigit((unsigned char)digits[n]))
+				n++;
+			if (n > 0 && n < 3) {
+				int add = 3 - n;
+				size_t len = strlen(buffer);
+				if (len + add < (size_t)buf_len) {
+					memmove(digits + add, digits, strlen(digits) + 1);
+					memset(digits, '0', add);
+					while (add > 0 && buffer[0] == ' ') {
+						memmove(buffer, buffer + 1, strlen(buffer));
+						add--;
+					}
+					len = strlen(buffer);
+					while (add > 0 && len > 0 && buffer[len - 1] == ' ') {
+						buffer[--len] = 0;
+						add--;
+					}
+				}
+			}
+		}
+	}
 
 	locale_data = localeconv();
 	decimal_point = locale_data->decimal_point;

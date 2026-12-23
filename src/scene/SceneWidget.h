@@ -6,6 +6,7 @@
 #pragma once
 
 #include "Renderer.h"
+#include "Gpu.h"
 #include "SceneSettings.h"
 #include "SceneView.h"
 
@@ -19,18 +20,22 @@
 namespace scene {
 
 // A body of the scripts (EntityBody, as snapshotted) in the scene's terms.
-SceneView::ScriptBody scriptBodyOf(const PreviewBody& p);
+SceneView::ScriptBody scriptBodyOf(PreviewBody p);
 
 class SceneWidget {
 public:
-    SceneWidget(SDL_GPUDevice* device, const tr::AssetLibrary& assets);
+    SceneWidget(gpu::Device* device, const tr::AssetLibrary& assets);
     ~SceneWidget();
     // Draws the view at width x height (its own colour target, returned) for the settings, dt seconds after the last frame.
     // UpdateCameraToHead requests are carried out here; the camera and projection they set are written back into settings.
-    SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SceneSettings& settings, int width, int height, float dt);
+    gpu::Texture* render(gpu::CommandBuffer* commands, SceneSettings& settings, int width, int height, float dt);
+    // Whether the last render() showed the view complete: every model it asked for loaded (or failed) and the UpdateCameraToHead
+    // request carried out. A buffered view's kept image waits for this (see UiRender).
+    bool complete() const { return complete_; }
 
 private:
-    SDL_GPUDevice* device_;
+    bool complete_ = false;
+    gpu::Device* device_;
     const tr::AssetLibrary& assets_;
     std::unique_ptr<Renderer> renderer_;
     uint32_t headDone_ = 0;               // the last UpdateCameraToHead request carried out

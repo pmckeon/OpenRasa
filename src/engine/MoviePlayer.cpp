@@ -1,5 +1,6 @@
 // MoviePlayer.cpp - see MoviePlayer.h.
 #include "MoviePlayer.h"
+#include "Gpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,7 +11,7 @@ namespace engine::ui {
 
 MoviePlayback::~MoviePlayback() {
     if (audio_) SDL_DestroyAudioStream(audio_);
-    if (texture_) SDL_ReleaseGPUTexture(device_, texture_);
+    if (texture_) gpu::ReleaseTexture(device_, texture_);
 }
 
 bool MoviePlayback::open(const std::string& path, float volume) {
@@ -61,7 +62,10 @@ bool MoviePlayback::update() {
             pushed_ += samples.size() / size_t(movie_.audioChannels());
         }
     }
-    if (decoded) convert();
+    // The picture is converted only when it is drawn (texture()): while the window is minimised the movie keeps decoding - every
+    // shipped movie has one keyframe (frame 0), so the frames cannot be skipped - but nothing turns them into RGBA. On restore the
+    // newest frame is converted once: the picture has jumped ahead, as retail's does (user, 2026-11-26).
+    if (decoded) pictureStale_ = true;
     return movie_.nextFrame() + 1 < movie_.frameCount();
 }
 
@@ -89,40 +93,44 @@ void MoviePlayback::convert() {
     changed_ = true;
 }
 
-SDL_GPUTexture* MoviePlayback::texture(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands) {
+gpu::Texture* MoviePlayback::texture(gpu::Device* device, gpu::CommandBuffer* commands) {
+    if (pictureStale_) {
+        convert();
+        pictureStale_ = false;
+    }
     if (rgba_.empty()) return nullptr;
     if (!texture_) {
         device_ = device;
-        SDL_GPUTextureCreateInfo info = {};
-        info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        gpu::TextureCreateInfo info = {};
+        info.type = gpu::TEXTURETYPE_2D;
+        info.format = gpu::TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.usage = gpu::TEXTUREUSAGE_SAMPLER;
         info.width = uint32_t(movie_.width());
         info.height = uint32_t(movie_.height());
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
-        texture_ = SDL_CreateGPUTexture(device, &info);
+        texture_ = gpu::CreateTexture(device, &info);
         changed_ = true;
     }
     if (changed_ && texture_) {
-        SDL_GPUTransferBufferCreateInfo tb = {};
-        tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        gpu::TransferBufferCreateInfo tb = {};
+        tb.usage = gpu::TRANSFERBUFFERUSAGE_UPLOAD;
         tb.size = uint32_t(rgba_.size());
-        SDL_GPUTransferBuffer* buffer = SDL_CreateGPUTransferBuffer(device, &tb);
-        void* mapped = SDL_MapGPUTransferBuffer(device, buffer, false);
+        gpu::TransferBuffer* buffer = gpu::CreateTransferBuffer(device, &tb);
+        void* mapped = gpu::MapTransferBuffer(device, buffer, false);
         std::memcpy(mapped, rgba_.data(), rgba_.size());
-        SDL_UnmapGPUTransferBuffer(device, buffer);
-        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
-        SDL_GPUTextureTransferInfo from = {};
+        gpu::UnmapTransferBuffer(device, buffer);
+        gpu::CopyPass* copy = gpu::BeginCopyPass(commands);
+        gpu::TextureTransferInfo from = {};
         from.transfer_buffer = buffer;
-        SDL_GPUTextureRegion to = {};
+        gpu::TextureRegion to = {};
         to.texture = texture_;
         to.w = uint32_t(movie_.width());
         to.h = uint32_t(movie_.height());
         to.d = 1;
-        SDL_UploadToGPUTexture(copy, &from, &to, false);
-        SDL_EndGPUCopyPass(copy);
-        SDL_ReleaseGPUTransferBuffer(device, buffer);
+        gpu::UploadToTexture(copy, &from, &to, false);
+        gpu::EndCopyPass(copy);
+        gpu::ReleaseTransferBuffer(device, buffer);
         changed_ = false;
     }
     return texture_;

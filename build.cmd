@@ -2,6 +2,9 @@
 rem Builds OpenRasa (release) with Visual Studio's own compiler, CMake and vcpkg - no other setup needed.
 rem   build.cmd            builds out\build\release\OpenRasa.exe
 rem   build.cmd package    also makes out\build\release\package\OpenRasa-<version>-windows-x64.zip
+rem   build.cmd xp         builds out\build\release-xp\OpenRasa.exe (build.cmd xp package: also its package\OpenRasa-<version>-windows-xp-x86.zip): 32-bit, Direct3D 9, runs on Windows XP SP3 and later. Needs two more
+rem                        installs: "MSVC v141 - VS 2017 C++ x64/x86 build tools (v14.16)" (Visual Studio Installer, Individual
+rem                        components) and the Windows 10 SDK 10.0.17763 (developer.microsoft.com Windows SDK archive, version 1809).
 rem Works from Explorer (double-click), cmd or PowerShell. Needs Visual Studio 2022 or later, or the free Build Tools for
 rem Visual Studio, with "Desktop development with C++" (includes CMake and vcpkg). The first build also builds the libraries (several minutes).
 setlocal
@@ -23,10 +26,26 @@ if not defined VSDIR (
 )
 echo Visual Studio: %VSDIR%
 
-rem The compiler's environment (include and library paths, Ninja) - what a "Developer Command Prompt" sets up.
+rem The compiler's environment (include and library paths, Ninja) - what a "Developer Command Prompt" sets up. The XP build: the v141 toolset
+rem and the Windows 10 SDK 10.0.17763, whose static C runtime still runs on XP (triplets\x86-windows-xp.cmake).
+set "PRESET=release"
+if /i "%~1"=="xp" goto xpenv
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+goto envdone
+:xpenv
+set "PRESET=release-xp"
+if not exist "%VSDIR%\VC\Auxiliary\Build\14.16" (
+    echo The XP build needs "MSVC v141 - VS 2017 C++ x64/x86 build tools ^(v14.16^)": Visual Studio Installer, Individual components.
+    goto fail
+)
+if not exist "%ProgramFiles(x86)%\Windows Kits\10\Lib\10.0.17763.0\ucrt" (
+    echo The XP build needs the Windows 10 SDK 10.0.17763 ^(version 1809, from the Windows SDK archive on developer.microsoft.com^).
+    goto fail
+)
+call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" amd64_x86 10.0.17763.0 -vcvars_ver=14.16 >nul 2>&1
+:envdone
 if errorlevel 1 (
-    echo Could not set up the Visual Studio x64 compiler environment.
+    echo Could not set up the Visual Studio compiler environment.
     goto fail
 )
 
@@ -42,18 +61,21 @@ rem Visual Studio's CMake (the presets need 3.21 or newer; an older CMake on PAT
 set "CMAKE=%VSDIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if not exist "%CMAKE%" set "CMAKE=cmake"
 
-"%CMAKE%" --preset release
+"%CMAKE%" --preset %PRESET%
 if errorlevel 1 goto fail
-"%CMAKE%" --build out/build/release --target OpenRasa
+"%CMAKE%" --build out/build/%PRESET% --target OpenRasa
 if errorlevel 1 goto fail
-if /i "%~1"=="package" (
-    "%CMAKE%" --build out/build/release --target package
+set "PACKAGE="
+if /i "%~1"=="package" set "PACKAGE=1"
+if /i "%~2"=="package" set "PACKAGE=1"
+if defined PACKAGE (
+    "%CMAKE%" --build out/build/%PRESET% --target package
     if errorlevel 1 goto fail
 )
 
 echo.
-echo Done: out\build\release\OpenRasa.exe
-if /i "%~1"=="package" echo Package: out\build\release\package\
+echo Done: out\build\%PRESET%\OpenRasa.exe
+if defined PACKAGE echo Package: out\build\%PRESET%\package\
 call :pause
 exit /b 0
 

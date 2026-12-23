@@ -387,6 +387,14 @@ ParticleSystem readParticleSystem(const Bytes& data) {
     if (c.version >= 2) {
         const Chunk bounds = readChunk(r);
         if (bounds.tag != fourcc("BBOX")) throw FormatError("expected BBOX but found " + tagName(bounds.tag));
+        s.hasBounds = true;
+        if (bounds.version >= 2) s.boundsEmpty = r.u8() != 0;
+        s.boundsMin = r.vec3();
+        s.boundsMax = r.vec3();
+        if (r.tell() + 16 <= bounds.end) {
+            s.boundsCentre = r.vec3();
+            s.boundsRadius = r.f32();
+        }
         r.seek(bounds.end);
         s.warmupInterval = r.f32();
         s.warmupCount = r.u32();
@@ -781,6 +789,17 @@ SfxPackage readSfxPackage(const Bytes& data) {
             t.fires = r.u8();
             finish(r, event);
             package.timers.push_back(t);
+        } else if (event.tag == fourcc("TCKL") && event.version >= 1 && event.version <= 3) {
+            SfxCullingShapeTickle t;
+            t.marker = r.u8();
+            if (event.version >= 3) {
+                t.maxCount = r.u32();
+                t.intervalMs = r.u32();
+                finish(r, event);
+            } else {
+                r.seek(event.end);      // v2's frame limit (the 2007 build's) is left unread: the chunk reader skips the rest
+            }
+            package.tickles.push_back(t);
         } else if (event.tag == fourcc("STOP")) {
             package.stops.push_back(r.u8());
         } else if (event.tag == fourcc("ACTR") && event.version >= 1 && event.version <= 2) {

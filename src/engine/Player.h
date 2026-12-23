@@ -81,7 +81,7 @@ uint64_t currentManifestation();   // gameclient.SetCurrentManifestationId (the 
 // at d <= nearDist, else linear to farMag at farDist; above 0 -> UserController::ShakeCamera (FUN_004f5d60).
 void packageCameraShake(const float at[3], float nearDist, float nearMag, float farDist, float farMag);
 // The camera, as scene ViewCamera terms: position, yaw / pitch (forward = (sin yaw cos pitch, sin pitch, cos yaw cos pitch)), field
-// of view (vertical, radians). False without a controlled body.
+// of view (across the screen's LONGER side, radians - the caller turns it into the vertical angle). False without a controlled body.
 bool camera(float position[3], float& yaw, float& pitch, float& fovY);
 float viewZoom();   // the view's camera zoom (gfxView + 0xEC), 1 without a camera
 // The targeting decals (ui_target_areaofeffect.geo / ui_ground_targeting_object.geo) as the scene should draw them: shown, the mesh,
@@ -104,9 +104,6 @@ void reloadCameraProfiles();
 void testSetCameraYaw(float yaw);
 std::string cameraBodyMesh();            // the active camera profile's Geo (drawn at the camera in the HUD phase)
 void testSetCameraPitch(float pitch);   // test runs: the Normal camera's pitch
-// OpenRasa (with the arrival hold, EntityBody.h): while the player's body is held hidden, waiting for its arrival effect, the controls
-// do not move it - retail shows the body at once, so it never walks unseen.
-void setBodyHeld(bool held);
 void deliverCursorMove();                // the UI mouse move a cursor placement brings (SetCursorPos's WM_MOUSEMOVE), once a frame
 bool mouseLook();                         // StartMouseLook .. StopMouseLook: mouse motion turns the camera
 void mouseDelta(float dx, float dy);      // UI logical units (engine::mouseLookMotion converts pixels)

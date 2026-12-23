@@ -9,6 +9,7 @@
 #pragma once
 
 #include "UiCanvas.h"
+#include "Gpu.h"
 
 #include <SDL3/SDL.h>
 
@@ -25,11 +26,12 @@ struct Widget;
 bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quads);
 // The 3D views of the SceneView widgets among the quads (scene::SceneWidget), rendered into their textures (quad.texture); call each
 // frame before the UI pass, dt seconds after the last.
-void renderScenes(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, std::vector<UiCanvas::Quad>& quads, float dt);
+void renderScenes(gpu::CommandBuffer* commands, gpu::Device* device, std::vector<UiCanvas::Quad>& quads, float dt);
 // A RichText widget's layout as the game makes it (RichText.h), with the drawn glyphs' metrics at the current screen size; places
 // receives the runs' positions when given. For GetTextHeight / ResizeToTextHeight and the link clicks.
 RichLayout richTextLayout(Widget* w, RichMeasure* measureOut = nullptr);
 float uiScaleX();   // screen pixels per logical unit across
+float uiScaleY();   // screen pixels per logical unit down
 // Text.WrapText (FUN_008f9860): text broken into the widget's width (GetSize x the screen scale, truncated) in its font.
 std::vector<std::pair<int, int>> wrapTextLines(const Widget* w, const std::u16string& text);
 // A character's advance in logical units in the range of the font that holds it (the canvas's faces, system fonts included).

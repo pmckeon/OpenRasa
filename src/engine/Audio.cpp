@@ -1,5 +1,6 @@
 // Audio.cpp - see Audio.h.
 #include "Audio.h"
+#include "DevEnv.h"
 
 #include "Assets.h"
 #include "EntityBody.h"
@@ -8,6 +9,7 @@
 #include <SDL3_mixer/SDL_mixer.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +66,8 @@ std::map<int, AudioSet> sets;
 
 bool enabled = true;
 float masterVolume = 1, musicVolume = 1, effectsVolume = 1;
+bool windowShown = true;   // GameClient's visibility slot (FUN_004d2ae0): the master level, 0 while the window is hidden
+float mixerGain() { return windowShown ? masterVolume : 0.0f; }
 unsigned outputRate = 44100;           // Client.Audio.PlaybackFrequency (default 44100 at 0x00bc5744): Miles' driver rate
 unsigned outputBits = 16;              // Client.Audio.PlaybackBits (default 16 at 0x00bc5748): the driver's sample size
 unsigned maxVoices = 64;               // Client.Audio.MaxHandles (FUN_004e3840, default 0x40; manager + 0x18)
@@ -118,7 +122,7 @@ bool start() {
         std::fprintf(stderr, "[audio] no audio device: %s\n", SDL_GetError());
         return false;
     }
-    MIX_SetMixerGain(mixer, masterVolume);
+    MIX_SetMixerGain(mixer, mixerGain());
     return true;
 }
 
@@ -128,6 +132,7 @@ struct Request {
     int set;                           // the audio set, or 0 for a single file (GetAudio2D / GetAudioStream)
     std::string* file;
     float volume;
+    float pan;                         // + 0x50: SetVolumePan's pan, 0.5 from the constructor (0x00bc7768)
     int music;                         // -1: the category's
     std::vector<MIX_Track*>* tracks;   // playing
     std::vector<std::unique_ptr<struct LowPass>>* filters;   // each track's Miles low-pass (occlusion)
@@ -174,15 +179,29 @@ bool isMusic(const Request* r) {
     return c != categories.end() && c->second.name.compare(0, 5, "Music") == 0;
 }
 
+// Miles' volume (traced 2026-11-23, mss32.dll): AudioBase::SetVolume (FUN_007b0d50) passes AIL_set_sample_volume_pan the product of
+// the sound's volume (the member's float), the request's (+ 0x3c) and the music / effects volume, and the pan (+ 0x50). Miles
+// (FUN_2112b0e0) keeps volume^(5/3) (pow with 1.6666666 at 0x211594c8; _CIpow FUN_2113fda0) - the 3D mix uses it (+ 0x7c) with the
+// speaker levels - and for the 2D mix per channel at pan 0.5 that x 0.8122522 (0x211594c0, = 0.5^0.3), else (1 - pan)^0.3 and
+// pan^0.3 (0x211594b8) x it (+ 0x84 / + 0x88). The mixer (FUN_2112dxxx, miles_all.c) multiplies in the driver's 2D or 3D level and
+// master volume, which the game never changes (no AIL_set_digital_master_volume_level). OpenRasa had the volume linear and the 2D
+// channels at full: 0.6-volume sounds 3 dB, centred 2D sounds 4.8 dB louder than retail.
 void applyGains(Request* r) {
     const float category = isMusic(r) ? musicVolume : effectsVolume;
     const float g3 = r->is3D ? r->gain3D : 1.0f;
-    for (size_t i = 0; i < r->tracks->size(); ++i) {
-        MIX_SetTrackGain((*r->tracks)[i], (*r->gains)[i] * r->volume * category * g3);
-        if (r->is3D) {
-            const MIX_StereoGains pan{r->left, r->right};
-            MIX_SetTrackStereo((*r->tracks)[i], &pan);
+    float left = 1.0f, right = 1.0f;
+    if (!r->is3D) {
+        if (r->pan == 0.5f) left = right = 0.8122522f;
+        else {
+            left = std::pow(std::max(1.0f - r->pan, 0.0f), 0.3f);
+            right = std::pow(std::max(r->pan, 0.0f), 0.3f);
         }
+    }
+    for (size_t i = 0; i < r->tracks->size(); ++i) {
+        const float volume = std::max((*r->gains)[i] * r->volume * category, 0.0f);
+        MIX_SetTrackGain((*r->tracks)[i], std::pow(volume, 5.0f / 3.0f) * g3);
+        const MIX_StereoGains pan = r->is3D ? MIX_StereoGains{r->left, r->right} : MIX_StereoGains{left, right};
+        MIX_SetTrackStereo((*r->tracks)[i], &pan);
     }
 }
 
@@ -356,7 +375,7 @@ void playFile(Request* r, const std::string& file, float soundVolume, bool loop,
     if (loop) SDL_SetNumberProperty(props, MIX_PROP_PLAY_LOOPS_NUMBER, -1);
     if (fadeInMs > 0) SDL_SetNumberProperty(props, MIX_PROP_PLAY_FADE_IN_MILLISECONDS_NUMBER, fadeInMs);
     if (!MIX_PlayTrack(t, props)) std::fprintf(stderr, "[audio] %s: %s\n", file.c_str(), SDL_GetError());
-    static const bool log = std::getenv("OPENRASA_AUDIOLOG") != nullptr;   // test runs: every sound started
+    static const bool log = devEnv("OPENRASA_AUDIOLOG") != nullptr;   // test runs: every sound started
     if (log) std::fprintf(stderr, "[audio] play %s (set %d, gain %.2f%s)\n", file.c_str(), r->set, MIX_GetTrackGain(t), loop ? ", loop" : "");
     if (log && r->is3D) {
         const float dx = r->position[0] - listenerPosition[0], dy = r->position[1] - listenerPosition[1], dz = r->position[2] - listenerPosition[2];
@@ -401,7 +420,7 @@ void startMuffleFade(int ms, float target) {
     muffleSlope = ms > 0 ? difference / float(ms) : 0.0f;
     if (muffleSlope == 0.0f || difference == 0.0f) muffleLeftMs = 0;
     stepMuffle(0);
-    static const bool log = std::getenv("OPENRASA_AUDIOLOG") != nullptr;
+    static const bool log = devEnv("OPENRASA_AUDIOLOG") != nullptr;
     if (log) std::fprintf(stderr, "[audio] muffle fade to %.2f over %d ms (level %.2f)\n", target, muffleLeftMs, muffleLevel);
     for (Request* r : activeRequests) applyMuffle(r);
 }
@@ -478,8 +497,11 @@ void applyDetailLevel(float level) {
     }
 }
 
-// One play of the set: a member by the set's selection (all of them for simultaneous). A looping set with one track and no silence
-// loops that track; otherwise update() starts the next play when the tracks end.
+// One play of the set: one member, chosen by the set's selection. A looping request (+ 0x64: the set's looping flag (set record + 0x24)
+// at CreateAudioRequest, SetAudioParams' loop after it) loops that member in Miles, so it is chosen once (traced 2026-11-23): Audio3D
+// (_Play FUN_007b30f0, FUN_007b3d80) and AudioStream (FUN_007b3a00) set the loop count to 0 (forever) whenever the request loops;
+// Audio2D (FUN_007b1300) only when the set's silence (+ 0x30) is under 0.5 s (0x00bc7768), else once - then the tick (FUN_007b0a10)
+// waits the silence and plays again, choosing anew. Otherwise update() starts the next play when the tracks end.
 void playOnce(Request* r) {
     if (r->set == 0) {
         playFile(r, *r->file, 1.0f, r->loop == 1, 0);
@@ -491,7 +513,8 @@ void playOnce(Request* r) {
     const auto c = categories.find(set.category);
     const int fadeIn = r->fadeInMs >= 0 ? r->fadeInMs : c != categories.end() ? c->second.fadeInMs : 0;
     const bool looping = r->loop >= 0 ? r->loop == 1 : set.looping;
-    const bool loopTrack = looping && set.members.size() == 1 && set.silenceSeconds <= 0;
+    const bool stream = c != categories.end() && c->second.music;
+    const bool loopTrack = looping && (r->is3D || stream || set.silenceSeconds < 0.5f);
     // Each play (FUN_007b0bd0, + 0x78 counted) takes one member: AudioSet::ChooseSound(the request's seed, index 0).
     const Member* m = chooseSound(set, r->seed);
     auto snd = sounds.find(m->sound);
@@ -603,6 +626,13 @@ PyObject* rSetVolume(PyObject* o, PyObject* args) {
     applyGains(r);
     return none();
 }
+// SetVolumePan(volume, pan) (0x00575FF0): + 0x3c = volume, + 0x50 = pan, then AudioBase::SetVolume.
+PyObject* rSetVolumePan(PyObject* o, PyObject* args) {
+    Request* r = reinterpret_cast<Request*>(o);
+    if (!PyArg_ParseTuple(args, const_cast<char*>("ff:SetVolumePan"), &r->volume, &r->pan)) return nullptr;
+    applyGains(r);
+    return none();
+}
 PyObject* rSetIsMusic(PyObject* o, PyObject* args) {
     Request* r = reinterpret_cast<Request*>(o);
     int v = 0;
@@ -611,7 +641,6 @@ PyObject* rSetIsMusic(PyObject* o, PyObject* args) {
     applyGains(r);
     return none();
 }
-PyObject* rIgnore(PyObject*, PyObject*) { return none(); }   // pan: not applied yet
 // SetRandomSeed(f) (0x00575ef0): the request's + 0x68 (ChooseSound's seed).
 PyObject* rSetRandomSeed(PyObject* o, PyObject* args) {
     float seed = 0;
@@ -657,7 +686,7 @@ PyMethodDef requestMethods[] = {
     {const_cast<char*>("SetVolume"), rSetVolume, METH_VARARGS, nullptr},
     {const_cast<char*>("SetIsMusic"), rSetIsMusic, METH_VARARGS, nullptr},
     {const_cast<char*>("SetAudioParams"), reinterpret_cast<PyCFunction>(rSetAudioParams), METH_VARARGS | METH_KEYWORDS, nullptr},
-    {const_cast<char*>("SetVolumePan"), rIgnore, METH_VARARGS, nullptr},
+    {const_cast<char*>("SetVolumePan"), rSetVolumePan, METH_VARARGS, nullptr},
     {const_cast<char*>("SetPosition"), rSetPosition, METH_VARARGS, nullptr},
     {const_cast<char*>("SetRandomSeed"), rSetRandomSeed, METH_VARARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}};
@@ -687,6 +716,7 @@ PyObject* newRequest(int set, const std::string& file) {
     r->set = set;
     r->file = new std::string(file);
     r->volume = 1;
+    r->pan = 0.5f;
     r->music = set == 0 ? 0 : -1;
     r->tracks = new std::vector<MIX_Track*>();
     r->filters = new std::vector<std::unique_ptr<LowPass>>();
@@ -842,9 +872,9 @@ PyObject* mGetMasterVolume(PyObject*, PyObject*) { return getVolume(masterVolume
 PyObject* mGetMusicVolume(PyObject*, PyObject*) { return getVolume(musicVolume); }
 PyObject* mGetEffectsVolume(PyObject*, PyObject*) { return getVolume(effectsVolume); }
 void regain() {
-    if (mixer) MIX_SetMixerGain(mixer, masterVolume);
+    if (mixer) MIX_SetMixerGain(mixer, mixerGain());
     for (Request* r : activeRequests) applyGains(r);
-    static const bool log = std::getenv("OPENRASA_AUDIOLOG") != nullptr;
+    static const bool log = devEnv("OPENRASA_AUDIOLOG") != nullptr;
     if (log) std::fprintf(stderr, "[audio] volumes master %.2f music %.2f effects %.2f (%zu playing)\n", masterVolume, musicVolume,
                           effectsVolume, activeRequests.size());
 }
@@ -878,7 +908,16 @@ void configure(bool on, float master, float music, float effects, unsigned maxHa
     regain();   // the mixer's master gain and every playing sound's gain at once (the options' sliders change them while dragged)
 }
 
-float masterGain() { return enabled ? masterVolume : 0.0f; }
+float masterGain() { return enabled ? mixerGain() : 0.0f; }
+// PalantirApp's window messages (FUN_0059f140) call the app's slot + 0x20 with 0 when the window is minimised (WM_SIZE SIZE_MINIMIZED /
+// SIZE_MAXHIDE) and with 1 when it is restored, and with WM_SHOWWINDOW's flag; GameClient's (FUN_004d2ae0) sets Miles' digital master
+// volume to 0 while hidden and back to the stored level (+ 0xf8) when shown - the volume the scripts read is unchanged.
+void setWindowShown(bool shown) {
+    if (shown == windowShown) return;
+    windowShown = shown;
+    if (mixer) MIX_SetMixerGain(mixer, mixerGain());
+    std::fprintf(stderr, "[audio] window %s: mixer gain %.2f\n", shown ? "shown" : "hidden", double(mixerGain()));
+}
 bool running() { return start(); }
 
 PyObject* managerObject() {
@@ -1083,7 +1122,7 @@ void update(int msElapsed) {
         orderChanged = false;
     }
     const std::vector<Request*> list = requestOrder;   // the walk may stop requests (deactivate)
-    static const bool log = std::getenv("OPENRASA_AUDIOLOG") != nullptr;
+    static const bool log = devEnv("OPENRASA_AUDIOLOG") != nullptr;
     unsigned voices = 0;
     std::map<int, unsigned> categoryVoices;
     std::vector<Request*> toStart;
@@ -1097,6 +1136,10 @@ void update(int msElapsed) {
         const bool park = r->state == 3 || voices >= maxVoices || inCategory >= limit ||
                           (r->rampLeft <= 0 && !r->fadingOut && r->audibility <= 1.0f / 64.0f);
         if (park) {
+            if (log && r->state == 2)
+                std::fprintf(stderr, "[audio] parked: set %d (%s; audibility %.3f, category %d %u / %u, voices %u / %u)\n", r->set,
+                             voices >= maxVoices ? "no voice left" : inCategory >= limit ? "category full" : "too quiet", r->audibility, categoryId,
+                             inCategory, limit, voices, maxVoices);
             if (isLooping(r)) {
                 if (r->state == 2) r->state = 1;
             } else if (r->state == 1 || r->state == 2) {
@@ -1191,7 +1234,7 @@ uint64_t playPackageSound(int audioSet, const std::array<float, 3>& position, bo
     if (c == categories.end()) return 0;
     // A body below the SFX relevance threshold plays only categories whose name starts "Music" (category + 0x24).
     if (lowRelevance && c->second.name.compare(0, 5, "Music") != 0) {
-        if (std::getenv("OPENRASA_AUDIOLOG"))
+        if (devEnv("OPENRASA_AUDIOLOG"))
             std::fprintf(stderr, "[audio] package sound set %d (%s) at %.2f %.2f %.2f not played: low relevance\n", audioSet, s->second.name.c_str(),
                          position[0], position[1], position[2]);
         return 0;
@@ -1210,7 +1253,7 @@ uint64_t playPackageSound(int audioSet, const std::array<float, 3>& position, bo
     Py_XDECREF(result);
     const uint64_t handle = ++packageSoundCounter;
     packageSounds[handle] = o;
-    if (std::getenv("OPENRASA_AUDIOLOG"))
+    if (devEnv("OPENRASA_AUDIOLOG"))
         std::fprintf(stderr, "[audio] package sound %llu: set %d (%s) at %.2f %.2f %.2f%s\n", static_cast<unsigned long long>(handle), audioSet,
                      s->second.name.c_str(), position[0], position[1], position[2], lowRelevance ? " (low relevance)" : "");
     return handle;
@@ -1229,7 +1272,7 @@ void releasePackageSound(uint64_t handle, bool fade, int fadeMs) {
     auto it = packageSounds.find(handle);
     if (it == packageSounds.end()) return;
     Request* r = reinterpret_cast<Request*>(it->second);
-    if (std::getenv("OPENRASA_AUDIOLOG"))
+    if (devEnv("OPENRASA_AUDIOLOG"))
         std::fprintf(stderr, "[audio] package sound %llu released (set %d, state %d%s)\n", static_cast<unsigned long long>(handle), r->set,
                      r->state, fade ? ", fade" : "");
     if (fade && r->active && r->state != 3) {
@@ -1241,7 +1284,7 @@ void releasePackageSound(uint64_t handle, bool fade, int fadeMs) {
 
 void loadEmitters(const std::vector<tr::AudioEmitter>& list) {
     clearEmitters();
-    if (std::getenv("OPENRASA_AUDIOLOG")) std::fprintf(stderr, "[audio] %zu emitters\n", list.size());
+    if (devEnv("OPENRASA_AUDIOLOG")) std::fprintf(stderr, "[audio] %zu emitters\n", list.size());
     for (const tr::AudioEmitter& p : list) {
         Emitter e;
         e.props = p;
@@ -1264,7 +1307,7 @@ Request* regionAmbient = nullptr;
 int regionAmbientSet = 0;
 
 void setRegionAmbient(int audioSet, bool immediate) {
-    static const bool log = std::getenv("OPENRASA_AUDIOLOG") != nullptr;
+    static const bool log = devEnv("OPENRASA_AUDIOLOG") != nullptr;
     if (audioSet != 0 && audioSet == regionAmbientSet) return;
     if (regionAmbient) {
         if (log) std::fprintf(stderr, "[audio] region ambient: set %d stopped%s\n", regionAmbientSet, immediate ? " (immediate)" : "");
@@ -1335,7 +1378,7 @@ void stopMusic(int fadeMs) {
     if (music.state != 1) music.state = 0;
 }
 bool playMusic(int set) {
-    static const bool log = std::getenv("OPENRASA_AUDIOLOG") != nullptr;
+    static const bool log = devEnv("OPENRASA_AUDIOLOG") != nullptr;
     if (music.stream) return false;
     if (!sets.count(set)) return false;   // CreateAudioRequest of an unknown set gives no request (UNVERIFIED: the exe's message)
     Request* r = reinterpret_cast<Request*>(newRequest(set, ""));

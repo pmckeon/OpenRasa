@@ -1,4 +1,5 @@
 #include "TrConnection.h"
+#include "DevEnv.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -10,7 +11,7 @@ namespace {
 
 bool logging() {
     static const bool on = [] {
-        const char* v = std::getenv("OPENRASA_NETLOG");
+        const char* v = devEnv("OPENRASA_NETLOG");
         return v && *v == '1';
     }();
     return on;
@@ -131,7 +132,7 @@ void TrConnection::handleFrame(std::vector<uint8_t>& body) {
                 close();
                 return;
             }
-            if (const char* dbg = std::getenv("OPENRASA_NETDEBUG"); dbg && *dbg == '1') {
+            if (const char* dbg = devEnv("OPENRASA_NETDEBUG"); dbg && *dbg == '1') {
                 auto hex = [](const char* name, const std::vector<uint8_t>& v) {
                     std::printf("[net] dh %s ", name);
                     for (uint8_t c : v) std::printf("%02x", c);
@@ -155,14 +156,14 @@ void TrConnection::handleFrame(std::vector<uint8_t>& body) {
     }
     case Stage::AwaitAck:
         if (encrypted_) {
-            if (const char* dbg = std::getenv("OPENRASA_NETDEBUG"); dbg && *dbg == '1') {
+            if (const char* dbg = devEnv("OPENRASA_NETDEBUG"); dbg && *dbg == '1') {
                 std::printf("[net] dh ack ");
                 for (uint8_t c : body) std::printf("%02x", c);
                 std::printf("\n");
             }
             std::vector<uint8_t> plain;
             if (!cipher_.decrypt(body, plain)) plain.clear();
-            if (const char* dbg = std::getenv("OPENRASA_NETDEBUG"); dbg && *dbg == '1') {
+            if (const char* dbg = devEnv("OPENRASA_NETDEBUG"); dbg && *dbg == '1') {
                 std::printf("[net] dh plain ");
                 for (uint8_t c : plain) std::printf("%02x", c);
                 std::printf("\n");

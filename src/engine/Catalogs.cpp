@@ -1,5 +1,6 @@
 // Catalogs.cpp - see Catalogs.h.
 #include "Catalogs.h"
+#include "CrashLog.h"
 
 #include "Assets.h"
 #include "Stub.h"
@@ -65,7 +66,10 @@ void workerLoop() {
 }
 
 void startWorker() {
-    if (!worker.joinable()) worker = std::thread(workerLoop);
+    if (!worker.joinable()) worker = std::thread([] {
+        std::set_terminate(engine::logTerminate);
+        workerLoop();
+    });
 }
 
 PyObject* none() {

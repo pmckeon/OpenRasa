@@ -1,5 +1,9 @@
 // Engine.cpp - see Engine.h.
 #include "Engine.h"
+#include "DevEnv.h"
+#include "Gpu.h"
+#include <Python.h>
+#include <frameobject.h>
 #include "ClientVersion.h"
 #include "Stub.h"
 #include "PyCppObject.h"
@@ -711,7 +715,7 @@ void saveClientConfig() {
     for (const OptionNode* n : enumerateOptions("Client."))
         if (n->persistent && !n->name.empty()) items[optionPath(n)] = n->value;
     // OPENRASA_CLIENTCFG_OUT=<file> (test runs): write there instead, the game's file untouched.
-    const char* testOut = std::getenv("OPENRASA_CLIENTCFG_OUT");
+    const char* testOut = devEnv("OPENRASA_CLIENTCFG_OUT");
     const std::filesystem::path path = testOut && *testOut ? std::filesystem::path(testOut) : std::filesystem::path(gameRoot) / "client.cfg";
     std::error_code ec;
     const std::filesystem::path backup = std::filesystem::path(gameRoot) / "client.cfg.openrasa-original";
@@ -1073,6 +1077,31 @@ void registerDefaultOptions() {
         {"Client.Graphics.VSync.DisableUI", "False", false},
         {"Client.Graphics.ScreenShotAsBMP", "False", true},
         {"Client.Graphics.ScreenShotAsBMP.DisableUI", "False", false},
+        // OpenRasa's own (not the exe's), under the game's Client.Graphics so they are not tied to one client: borderless fullscreen
+        // (VideoRequest::borderless) and the /rt... switches' saved states (rayTracingOptions).
+        {"Client.Graphics.BorderlessFullscreen", "False", true},
+        {"Client.Graphics.RayTracing.Shadows", "False", true},
+        {"Client.Graphics.RayTracing.Reflections", "False", true},
+        {"Client.Graphics.RayTracing.Glossy", "True", true},
+        {"Client.Graphics.RayTracing.Sky", "False", true},
+        {"Client.Graphics.RayTracing.Glow", "False", true},
+        {"Client.Graphics.RayTracing.Bounce", "False", true},
+        {"Client.Graphics.RayTracing.Quality", "High", true},
+        // Anisotropic filtering of material and terrain textures (0 off = retail, 2 / 4 / 8 / 16) and the high-quality terrain
+        // (the game's Terrain_Deferred_NormalGlowSpec, otherwise only /dl_hqt at quality level 6; deferred frames only). Chat: /cl_aniso, /cl_hqterrain.
+        {"Client.Graphics.AnisotropicFiltering", "0", true},
+        {"Client.Graphics.HighQualityTerrain", "False", true},
+        // Bloom: the lit pieces' glow spread as a halo, strength in percent (0 off = retail, 100 the default strength). /cl_bloom.
+        {"Client.Graphics.Bloom", "0", true},
+        // Soft particles: sprites fade out where they meet geometry instead of cutting a hard line (False = retail). /cl_softparticles.
+        {"Client.Graphics.SoftParticles", "False", true},
+        // FXAA in place of the game's software anti-aliasing (False = retail). /cl_fxaa.
+        {"Client.Graphics.FXAA", "False", true},
+        // The shipped .vis visibility sets hide what the camera cannot see (False = retail, which never loads them). /cl_pvs.
+        {"Client.Graphics.PVS", "False", true},
+        // The Performance Tracker's true frame rate (False = the game's averaged value) and the frame rate cap (0 = none). /cl_fps, /cl_fpscap.
+        {"Client.Graphics.TrueFramerate", "False", true},
+        {"Client.Graphics.FrameRateCap", "0", true},
     };
     for (const Entry& e : entries) addOption(e.name, e.value, e.persistent);
 }
@@ -1080,6 +1109,7 @@ void registerDefaultOptions() {
 // Reading client.cfg (FUN_00561480, the client serializer's import): an old file's [Client] Language makes
 // Client.UserInterface.Language (AddOption "English", persistent, then SetOption with that item's value); the [Options] items are set
 // with SetOption (new ones persistent) - only when [ConfigInfo] Version is 2 (strtol base 0).
+void applyRayTracingOptions();
 void loadOptions() {
     loadingOptions = true;
     struct Done {
@@ -1107,6 +1137,7 @@ void loadOptions() {
     antiAliasingOptionChanged("client.graphics.hardwarefsaa");
     // GameClient::Initialize (FUN_004cd8c0, 0x004cf963) reads it once into DAT_00d07ab1, True when missing; no observer.
     setMeshCompression(boolOptionValue("Client.Graphics.EnableMeshCompression", true));
+    applyRayTracingOptions();
 }
 
 // The command line's options (tabula_rasa.exe WinMain FUN_00402130 and FUN_004017b0, see CommandLine.h), in the original's order:
@@ -1261,9 +1292,39 @@ bool scheduleMethodCall(unsigned long long entityId, const char* method, PyObjec
     return true;
 }
 
+// OPENRASA_SCHEDLOG=1: the scheduled methods' own calls (levels 5 - 7 under RunMethods, below entitymanager's dispatch) taking 8 ms or more, by file, function and line -
+// a profile hook installed for this section only (OPENRASA_PYPROF profiles everything, too slow on the XP VM to log in).
+namespace schedlog {
+struct Open {
+    PyFrameObject* frame;
+    uint64_t start;
+};
+std::vector<Open> stack;
+int hook(PyObject*, PyFrameObject* frame, int what, PyObject*) {
+    if (what == PyTrace_CALL) {
+        stack.push_back({frame, SDL_GetPerformanceCounter()});
+    } else if (what == PyTrace_RETURN && !stack.empty()) {
+        const Open o = stack.back();
+        stack.pop_back();
+        const double ms = double(SDL_GetPerformanceCounter() - o.start) * 1000.0 / double(SDL_GetPerformanceFrequency());
+        if (ms >= 8.0 && stack.size() >= 5 && stack.size() < 8 && o.frame && o.frame->f_code)
+            std::fprintf(stderr, "[sched] %7.1f ms  depth %zu  %s:%s:%d\n", ms, stack.size(),
+                         PyString_AsString(o.frame->f_code->co_filename), PyString_AsString(o.frame->f_code->co_name),
+                         o.frame->f_code->co_firstlineno);
+    }
+    return 0;
+}
+}  // namespace schedlog
+
 void runScheduledMethods() {
     if (!runMethods) return;
+    static const bool schedLog = devEnv("OPENRASA_SCHEDLOG") != nullptr;
+    if (schedLog) {
+        schedlog::stack.clear();
+        PyEval_SetProfile(schedlog::hook, nullptr);
+    }
     PyObject* r = PyObject_CallObject(runMethods, nullptr);
+    if (schedLog) PyEval_SetProfile(nullptr, nullptr);
     if (!r) PyErr_Print();
     Py_XDECREF(r);
 }
@@ -1723,6 +1784,11 @@ struct FrameRate {
     uint32_t slot = 0, sum = 0, mean = 0;
     float fps = 30.0f;
 } frameRate;
+struct TrueFrameRate {
+    uint64_t ring[64] = {};
+    uint64_t sum = 0;
+    uint32_t slot = 0, count = 0;
+} trueFrameRate;
 void stepFrameRate() {
     FrameRate& f = frameRate;
     const uint64_t now = SDL_GetTicks();
@@ -1742,8 +1808,37 @@ void stepFrameRate() {
     static const uint64_t start = now;
     if (ms > 9) clientClock = uint32_t(now - start);
     if (ms > 9) world::clearLineOfSightCache();   // PreRender's timed step ends by clearing the walkable-surface LOS cache (0x004d237c)
+    // OpenRasa: the true frame rate beside the exe's - every frame's interval in nanoseconds, over the last 64 frames.
+    static uint64_t lastNs = 0;
+    const uint64_t nowNs = SDL_GetTicksNS();
+    if (lastNs != 0) {
+        TrueFrameRate& t = trueFrameRate;
+        const uint64_t d = nowNs - lastNs;
+        t.sum += d - t.ring[t.slot];
+        t.ring[t.slot] = d;
+        t.slot = (t.slot + 1) & 0x3f;
+        if (t.count < 64) ++t.count;
+    }
+    lastNs = nowNs;
 }
-PyObject* getFramerate(PyObject*, PyObject*) { return PyFloat_FromDouble(double(frameRate.fps)); }
+// GetFramerate (the Performance Tracker's FPS): the exe's PreRender average by default. Its 9 ms gate and whole-millisecond mean make it
+// a poor measure above ~100 fps (frames of 2.3 ms read as 166.667). OpenRasa extension: /cl_fps (Client.Graphics.TrueFramerate) switches
+// it to the true rate, frames counted over the last 64 frame intervals. The real-time quality scaling keeps the exe's value either way.
+double trueFramesPerSecond() {
+    const TrueFrameRate& t = trueFrameRate;
+    return t.count == 0 || t.sum == 0 ? 30.0 : double(t.count) * 1e9 / double(t.sum);
+}
+// OpenRasa extension: Client.Graphics.FrameRateCap (/cl_fpscap), frames a second, 0 = no cap (retail has none). main.cpp paces each frame
+// to it. Meant for variable-refresh monitors (a cap a few frames below the maximum keeps every frame in the monitor's range, with no
+// vsync queue) and to keep the GPU from running flat out in menus. Values outside 10 - 1000 count as no cap.
+int frameRateCapValue() {
+    const int v = intOptionValue("Client.Graphics.FrameRateCap", 0);
+    return v >= 10 && v <= 1000 ? v : 0;
+}
+PyObject* getFramerate(PyObject*, PyObject*) {
+    if (boolOptionValue("Client.Graphics.TrueFramerate", false)) return PyFloat_FromDouble(trueFramesPerSecond());
+    return PyFloat_FromDouble(double(frameRate.fps));
+}
 
 // gameclient.GetPerformanceData() (FUN_004d94a0): (memory load, used virtual memory in MB, the RQS degradation) - FUN_004d7420's
 // GlobalMemoryStatusEx dwMemoryLoad and (ullTotalVirtual - ullAvailVirtual) >> 20, and TRRQS's slot 4 (render settings + 0xe0).
@@ -1812,6 +1907,68 @@ PyObject* setNetworkResponseTime(PyObject*, PyObject*) { Py_RETURN_NONE; }
 // settings' change count (+ 0x14) and the settings are applied (FUN_007bca40) when it drops back to 0 - here they are read each frame.
 // Bits CallDebugFunction may not change unless the quality level (+ 0xB8) is Custom (6): 15 .. 25.
 uint32_t renderBits[2] = {0, 0};
+// OpenRasa's experimental ray tracing (not the game's): toggled by the chat commands /rt and /rt_<feature> (rayTracingCommand); their
+// environment variables give the start-up state.
+bool envSwitch(const char* name) {
+    if (!kDevTools || !name) return false;   // developer switches only
+    const char* v = devEnv(name);
+    return v && *v && *v != '0';
+}
+// The ray tracing switches. OPENRASA_RT=1 starts with every feature on (shadows, reflections, sky occlusion, glow, bounce; not the
+// debug view); /rt switches them all together (see rayTracingCommand).
+const bool rayAllAtStart = envSwitch("OPENRASA_RT");
+bool rayShadowsOn = rayAllAtStart || envSwitch("OPENRASA_RTSHADOWS");
+bool rayViewOn = envSwitch("OPENRASA_RTVIEW");
+bool rayReflectionsOn = rayAllAtStart || envSwitch("OPENRASA_RTREFLECTIONS");
+bool rayGlossyOn = !(devEnv("OPENRASA_RTGLOSSY") && *devEnv("OPENRASA_RTGLOSSY") == '0');
+bool raySkyOn = rayAllAtStart || envSwitch("OPENRASA_RTSKY");
+bool rayGlowOn = rayAllAtStart || envSwitch("OPENRASA_RTGLOW");
+bool rayBounceOn = rayAllAtStart || envSwitch("OPENRASA_RTBOUNCE");
+bool rayPlacedLightsOn = !envSwitch("OPENRASA_RTNOPLACED");
+// The ray tracing quality level (Renderer::setRayQuality): 0 low, 1 medium, 2 high. /rt low, /rt medium, /rt high; saved as
+// Client.Graphics.RayTracing.Quality (Low / Medium / High, anything else High); OPENRASA_RTQUALITY=low|medium|high for one run.
+int rayQualityLevel = 2;
+int rayQualityFromText(const std::string& text) {
+    const std::string t = lower(text);
+    return t == "low" ? 0 : t == "medium" ? 1 : 2;
+}
+const char* rayQualityText(int level) { return level == 0 ? "Low" : level == 1 ? "Medium" : "High"; }
+// The ray-traced glow lights' strength in percent (Renderer::setRayGlowPower): /rt_glowpower <0 - 1000>, saved as
+// Client.Graphics.RayTracing.GlowPower (default 100).
+int rayGlowPowerPercent = 100;
+// OpenRasa's ray tracing switches remembered in client.cfg [Options] (Client.Graphics.RayTracing.<name>, persistent, so the client
+// serializer writes them with the other Client. options): read after client.cfg, written by their /rt command through the
+// options manager, client.cfg saved at once. The start-up environment variables still turn a switch on (OPENRASA_RTGLOSSY=0 off) for
+// that run, without changing the saved value. /rt_view and /rt_placed (debug) are not remembered.
+struct RayTracingOption {
+    const char* option;
+    bool* on;
+    const char* env;
+};
+const RayTracingOption rayTracingOptions[] = {
+    {"Client.Graphics.RayTracing.Shadows", &rayShadowsOn, kDevTools ? "OPENRASA_RTSHADOWS" : nullptr},
+    {"Client.Graphics.RayTracing.Reflections", &rayReflectionsOn, kDevTools ? "OPENRASA_RTREFLECTIONS" : nullptr},
+    {"Client.Graphics.RayTracing.Glossy", &rayGlossyOn, nullptr},
+    {"Client.Graphics.RayTracing.Sky", &raySkyOn, kDevTools ? "OPENRASA_RTSKY" : nullptr},
+    {"Client.Graphics.RayTracing.Glow", &rayGlowOn, kDevTools ? "OPENRASA_RTGLOW" : nullptr},
+    {"Client.Graphics.RayTracing.Bounce", &rayBounceOn, kDevTools ? "OPENRASA_RTBOUNCE" : nullptr},
+};
+void applyRayTracingOptions() {
+    for (const RayTracingOption& o : rayTracingOptions) {
+        *o.on = boolOptionValue(o.option, o.on == &rayGlossyOn);
+        if (o.env && (rayAllAtStart || envSwitch(o.env))) *o.on = true;
+    }
+    if (const char* g = devEnv("OPENRASA_RTGLOSSY"); g && *g == '0') rayGlossyOn = false;
+    const std::string* quality = optionValue("Client.Graphics.RayTracing.Quality");
+    rayQualityLevel = rayQualityFromText(quality ? *quality : "High");
+    if (const char* q = devEnv("OPENRASA_RTQUALITY"); q && *q) rayQualityLevel = rayQualityFromText(q);
+    rayGlowPowerPercent = std::clamp(intOptionValue("Client.Graphics.RayTracing.GlowPower", 100), 0, 1000);
+}
+void saveRayTracingOption(const bool* on) {
+    for (const RayTracingOption& o : rayTracingOptions)
+        if (o.on == on) setOption(o.option, *on ? "True" : "False");
+}
+
 bool renderBit(uint32_t index) { return index < 64 && (renderBits[index >> 5] >> (index & 31) & 1u) != 0; }
 void setRenderBit(uint32_t index, bool on) {
     if (index >= 64) return;
@@ -1982,15 +2139,179 @@ PyObject* enableBoneTrackingGlobal(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// A line in the chat window as a system message (communicator.Recv_SystemMessage) - OpenRasa's own commands' replies.
+void chatSystemMessage(const std::string& text) {
+    if (PyObject* module = PyImport_ImportModule("client.communicator")) {
+        if (PyObject* r = PyObject_CallMethod(module, const_cast<char*>("Recv_SystemMessage"), const_cast<char*>("s"), text.c_str())) Py_DECREF(r);
+        else PyErr_Clear();
+        Py_DECREF(module);
+    } else {
+        PyErr_Clear();
+    }
+}
+// The reply to a ray tracing command, in the chat window and the log.
+void rayTracingReply(const std::string& text) {
+    std::printf("[rt] %s\n", text.c_str());
+    std::fflush(stdout);
+    chatSystemMessage(text);
+}
+// OpenRasa's ray tracing chat commands (not the game's): /rt switches every feature together, /rt low | medium | high sets the quality,
+// /rt_<feature> toggles one. Retail's communicator.ProcessSlashCommand sends only /dl_ and /cl_ commands to the engine (anything else
+// goes to the developer hook and then the server), so OpenRasa hooks that function (installRayTracingChatCommands).
+std::string clientCommandList();   // below, with ParseClientCommand
+struct RayFeatureCommand {
+    const char* command;   // after "rt_"
+    const char* name;      // the chat reply
+    bool* on;
+};
+const RayFeatureCommand rayFeatureCommands[] = {
+    {"shadows", "Ray traced shadows", &rayShadowsOn},
+    {"reflections", "Ray traced reflections", &rayReflectionsOn},
+    {"glossy", "Ray traced glossy reflections", &rayGlossyOn},
+    {"sky", "Ray traced sky occlusion", &raySkyOn},
+    {"glow", "Ray traced glow", &rayGlowOn},
+    {"bounce", "Ray traced bounce light", &rayBounceOn},
+    {"placed", "Ray tracing of placed lights", &rayPlacedLightsOn},
+    {"view", "Ray tracing debug view", &rayViewOn},
+};
+std::string rayCommandList() {
+    std::string list = "/rt, /rt low, /rt medium, /rt high, /rt_glowpower <percent>";   // no "|": the chat font lacks it
+    for (const RayFeatureCommand& f : rayFeatureCommands) list += std::string(", /rt_") + f.command;
+    return list;
+}
+// command = the chat word after "/", lower case ("rt" or "rt_<feature>"); arg = the rest of the line. True when it was a ray tracing
+// command (handled, the reply in the chat).
+bool rayTracingCommand(const std::string& command, std::string arg) {
+    if (command != "rt" && command.rfind("rt_", 0) != 0) return false;
+    // Without ray tracing (the GPU or driver lacks ray queries - e.g. macOS, the Direct3D 9 build) the commands change and save
+    // nothing: the chat says so.
+    if (!world::rayTracingSupported()) {
+        rayTracingReply("Ray tracing is not available on this GPU or driver");
+        return true;
+    }
+    while (!arg.empty() && (arg.back() == ' ' || arg.back() == '	')) arg.pop_back();
+    while (!arg.empty() && (arg.front() == ' ' || arg.front() == '	')) arg.erase(arg.begin());
+    arg = lower(arg);
+    if (command == "rt") {
+        // /rt: every ray tracing feature at once - all off when any is on, else all on (the debug view, the glossy extension and the
+        // placed lights keep their own setting).
+        if (arg.empty()) {
+            bool* all[] = {&rayShadowsOn, &rayReflectionsOn, &raySkyOn, &rayGlowOn, &rayBounceOn};
+            bool any = false;
+            for (bool* on : all) any = any || *on;
+            for (bool* on : all) *on = !any;
+            for (bool* on : all) saveRayTracingOption(on);
+            saveClientConfig();
+            rayTracingReply(std::string("Ray tracing ") + (any ? "off" : "on") + " (shadows, reflections, sky, glow, bounce)");
+            return true;
+        }
+        // /rt low | medium | high: the ray tracing quality level (VulkanRenderer::setRayQuality), saved.
+        if (arg == "low" || arg == "medium" || arg == "high") {
+            rayQualityLevel = rayQualityFromText(arg);
+            setOption("Client.Graphics.RayTracing.Quality", rayQualityText(rayQualityLevel));
+            saveClientConfig();
+            rayTracingReply(std::string("Ray tracing quality ") + rayQualityText(rayQualityLevel));
+            return true;
+        }
+        rayTracingReply("Unknown ray tracing setting \"" + arg + "\". Commands: " + rayCommandList());
+        return true;
+    }
+    const std::string feature = command.substr(3);
+    // /rt_glowpower <percent>: the glow lights' strength (0 - 1000, 100 as tuned); without a number it says the current one.
+    if (feature == "glowpower") {
+        if (!arg.empty()) {
+            char* end = nullptr;
+            const long v = std::strtol(arg.c_str(), &end, 10);
+            if (end == arg.c_str() || *end != '\0' || v < 0 || v > 1000) {
+                rayTracingReply("/rt_glowpower takes a percentage from 0 to 1000 (100 is the default)");
+                return true;
+            }
+            rayGlowPowerPercent = int(v);
+            setOption("Client.Graphics.RayTracing.GlowPower", std::to_string(rayGlowPowerPercent));
+            saveClientConfig();
+        }
+        rayTracingReply("Ray traced glow power " + std::to_string(rayGlowPowerPercent) + "%");
+        return true;
+    }
+    for (const RayFeatureCommand& f : rayFeatureCommands) {
+        if (feature != f.command) continue;
+        *f.on = !*f.on;
+        saveRayTracingOption(f.on);
+        saveClientConfig();
+        rayTracingReply(std::string(f.name) + (*f.on ? " on" : " off"));
+        return true;
+    }
+    rayTracingReply("Unknown ray tracing command /" + command + ". Commands: " + rayCommandList());
+    return true;
+}
+// The hook: communicator.ProcessSlashCommand(commandStr) - commandStr is the chat line without its "/" (OnProcessChat). The command
+// word is split off at the first space and lowered as the original does; ray tracing commands are handled here, everything else goes
+// to the original function. OnProcessChat calls ProcessSlashCommand as a module global, so replacing the module attribute is enough.
+PyObject* originalProcessSlashCommand = nullptr;
+PyObject* processSlashCommandHook(PyObject*, PyObject* args) {
+    PyObject* line = nullptr;
+    if (!PyArg_ParseTuple(args, "O:ProcessSlashCommand", &line)) return nullptr;
+    std::string text;
+    if (PyObject* utf8 = PyUnicode_Check(line) ? PyUnicode_AsUTF8String(line) : nullptr) {
+        text = PyString_AsString(utf8);
+        Py_DECREF(utf8);
+    } else if (PyString_Check(line)) {
+        text = PyString_AsString(line);
+    }
+    PyErr_Clear();
+    const size_t space = text.find(' ');
+    const std::string command = lower(text.substr(0, space));
+    const std::string arg = space == std::string::npos ? std::string() : text.substr(space + 1);
+    if (rayTracingCommand(command, arg)) Py_RETURN_NONE;
+    // /cl alone: the list of OpenRasa's /cl_ setting commands (the game sends only "cl_..." to ParseClientCommand; a bare "cl" would
+    // go to the server as an unknown command).
+    if (command == "cl") {
+        chatSystemMessage("OpenRasa settings: " + clientCommandList());
+        Py_RETURN_NONE;
+    }
+    return PyObject_CallObject(originalProcessSlashCommand, args);
+}
+// Installed once client.communicator has been imported by the scripts (checked each frame; the engine does not import it itself, so
+// the scripts' import order is unchanged).
+void installRayTracingChatCommands() {
+    if (originalProcessSlashCommand || !Py_IsInitialized()) return;
+    PyObject* module = PyDict_GetItemString(PyImport_GetModuleDict(), "client.communicator");
+    if (!module) return;
+    PyObject* original = PyObject_GetAttrString(module, "ProcessSlashCommand");
+    if (!original) {
+        PyErr_Clear();
+        return;
+    }
+    originalProcessSlashCommand = original;
+    PyObject* hook = function("ProcessSlashCommand", processSlashCommandHook);
+    if (PyObject_SetAttrString(module, "ProcessSlashCommand", hook) != 0) PyErr_Print();
+    Py_DECREF(hook);
+}
+
 // ParseDLCommand(command, value) (FUN_004d6580; communicator.py passes "/dl_<name>" without the "/" - the handler skips 3 characters,
 // "dl_"): first every debug view bit is cleared (word 0 bits 28 - 31, word 1 bits 0 - 5), then the command sets one: shownormals 29,
 // showdepth 30, showdiffuse 28, showspecpower 31, showspecintensity w1 0, showglow w1 1, showedges w1 2, showdifflight w1 3, showspeclight
-// w1 4, showlight w1 5; showresult only clears. Toggles: hqt (bit 16), overdraw (w1 6), overdrawexpert (w1 7), complexity (w1 8),
-// fsaa (6); on / off clear / set bit 19 (deferred lighting), shadowon / off bit 21, fakeshadowon / off 23, specon / off 24, fsaaon / off
-// 6 - on, off, hqt and the shadow / spec ones only at quality level 6; "32" / "64" set render bit 20 (64-bit lighting) off / on; "mip<n>"
-// FUN_006a2340 (a texture mip bias - NOT traced); flush FUN_007ff850 (NOT traced); anything else FUN_007bd900 (a settings lookup by name
-// - NOT traced). The views draw only on the deferred path (render mode 5). OpenRasa shows normals, diffuse, specular power / intensity
-// and the light buffer (showlight and showdifflight alike); depth, glow, edges, specular light, overdraw and complexity are not drawn.
+// w1 4, showlight w1 5; showresult only clears. Toggles: hqt (bit 16), fsaa (6); on / off clear / set bit 19 (deferred lighting), shadowon
+// / off bit 21, fakeshadowon / off 23, specon / off 24, fsaaon / off 6 - on, off, hqt and the shadow / spec ones only at quality level 6;
+// "32" / "64" set render bit 20 (64-bit lighting) off / on; "mip<n>" FUN_006a2340 (a texture mip bias - NOT traced); flush FUN_007ff850
+// (NOT traced); anything else FUN_007bd900 (a settings lookup by name - NOT traced). The views draw only on the deferred path (render
+// mode 5).
+// overdraw (w1 6), overdrawexpert (w1 7), complexity (w1 8) toggle their bit (0x004d69bc ..: the bit flipped, then the settings
+// applied); showresult leaves them alone - unlike the /dl_show views, which every command clears first. NOT checked in game.
+// OpenRasa's extra views (cleared by every /dl_ command, as the game's views): /dl_showbloom = only the light the bloom adds, on black;
+// /dl_showbloomsource = what the bloom takes as glow before it is blurred (half size); both x 4 to be seen. Bloom off: shown as at 100 %.
+// /dl_showbloomkinds = the bloom's sources colour-coded over the scene in dim grey (half size): glow textures / glow colours green,
+// additive pieces that bloom magenta, additive light that does not dark red, particles blue (bloom.hlsl psBloomExtract).
+int bloomDebugView = 0;
+// And with ray tracing: /dl_showglowlight = the light glowing things cast on their surroundings alone (/rt_glow), /dl_showbouncelight =
+// the bounced light alone (/rt_bounce) - the light the composite would add, without the rest of the frame. Turn the ray-traced
+// light on with it (the view shows nothing of a light that is off).
+int rayLightDebugView = 0;
+// /dl_darkroom: the world with every light off - sky, sun, placed lights, fog colour, the environment reflection - so only what glows
+// by its own material shows (unlit and additive pieces, glow maps, particles) with the light it casts (/rt_glow) and its bloom: for
+// judging glow and bloom as in a dark room; in normal light they follow from it.
+bool darkRoomDebugView = false;
+
 PyObject* parseDLCommand(PyObject*, PyObject* args) {
     const char* command = nullptr;
     PyObject* value = nullptr;
@@ -1998,6 +2319,9 @@ PyObject* parseDLCommand(PyObject*, PyObject* args) {
     const char* c = std::strlen(command) >= 3 ? command + 3 : "";
     renderBits[0] &= 0x0fffffffu;
     renderBits[1] &= ~0x3fu;
+    bloomDebugView = 0;
+    rayLightDebugView = 0;
+    darkRoomDebugView = false;
     auto set = [](uint32_t word, uint32_t bit) { renderBits[word] |= bit; };
     auto toggle = [](uint32_t word, uint32_t bit) { renderBits[word] ^= bit; };
     const bool custom = videoQualityLevel == 6;
@@ -2026,6 +2350,18 @@ PyObject* parseDLCommand(PyObject*, PyObject* args) {
         set(1, 0x20u);
     } else if (optionCompare(c, "showglow") == 0) {
         set(1, 2u);
+    } else if (optionCompare(c, "showbloom") == 0) {
+        bloomDebugView = 1;
+    } else if (optionCompare(c, "showbloomsource") == 0) {
+        bloomDebugView = 2;
+    } else if (optionCompare(c, "showbloomkinds") == 0) {
+        bloomDebugView = 3;
+    } else if (optionCompare(c, "showglowlight") == 0) {
+        rayLightDebugView = 1;
+    } else if (optionCompare(c, "showbouncelight") == 0) {
+        rayLightDebugView = 2;
+    } else if (optionCompare(c, "darkroom") == 0) {
+        darkRoomDebugView = true;
     } else if (optionCompare(c, "hqt") == 0) {
         if (custom) toggle(0, 0x10000u);
     } else if (optionCompare(c, "overdraw") == 0) {
@@ -2064,11 +2400,107 @@ PyObject* parseDLCommand(PyObject*, PyObject* args) {
 // lines trimmed). cl_hue2test: up to 8 integers / 255 (missing ones 0, but the 4th and 7th 1.0) to a Hue2Colorizer visitor over the
 // main scene's bodies (FUN_007fe460) - OpenRasa does not draw Hue2, so it has no visible effect here. cl_reloadcameras: the user
 // controller's camera profiles read again (FUN_00551300: cameraprofiles.xml, cameraprofiles_internal.xml, cameraprofiles_custom.xml).
+// OpenRasa's /cl_ setting commands, for the list /cl alone (and an unknown /cl_ command) prints in the chat (no "|": the chat font
+// lacks it).
+std::string clientCommandList() {
+    return "/cl_bloom [on, off, 0 - 400], /cl_aniso [0, 2, 4, 8, 16], /cl_hqterrain, /cl_softparticles, /cl_fxaa, /cl_pvs, "
+           "/cl_reflections, /cl_fps, /cl_fpscap [10 - 1000, off] (on / off commands switch when given no argument)";
+}
 PyObject* parseClientCommand(PyObject*, PyObject* args) {
     const char* command = nullptr;
     const char* arguments = nullptr;
     if (!PyArg_ParseTuple(args, "ss:ParseClientCommand", &command, &arguments)) return nullptr;
     if (SDL_strcasecmp(command, "cl_reloadcameras") == 0) player::reloadCameraProfiles();
+    // OpenRasa extensions: /cl_reflections [on|off] (Client.Graphics.Reflections, the water reflection), /cl_hqterrain [on|off]
+    // (Client.Graphics.HighQualityTerrain), /cl_aniso [0|2|4|8|16] (Client.Graphics.AnisotropicFiltering) and /cl_bloom [on|off|<percent>]
+    // (Client.Graphics.Bloom), /cl_softparticles [on|off] (Client.Graphics.SoftParticles), /cl_fxaa [on|off] (Client.Graphics.FXAA),
+    // /cl_pvs [on|off] (Client.Graphics.PVS: the shipped .vis visibility sets), /cl_fps [on|off] (Client.Graphics.TrueFramerate: GetFramerate's
+    // true rate, see getFramerate), /cl_fpscap <n|off> (Client.Graphics.FrameRateCap, see frameRateCap)
+    // - set through the options
+    // manager like any option (applied at once, saved with client.cfg). Without an argument an on / off command switches and /cl_aniso
+    // goes between off and 16x, /cl_bloom between off and 100. The new state is shown in the chat window as a system message (communicator.Recv_SystemMessage).
+    std::string arg = arguments;
+    while (!arg.empty() && std::isspace(static_cast<unsigned char>(arg.back()))) arg.pop_back();
+    while (!arg.empty() && std::isspace(static_cast<unsigned char>(arg.front()))) arg.erase(arg.begin());
+    const std::string a = lower(arg);
+    auto onOff = [&](const char* name, const char* option, const char* label, std::string& reply) -> int {   // 1 on, 0 off, -1 bad
+        bool on = !boolOptionValue(option, false);
+        if (!a.empty()) {
+            if (a == "on" || a == "1" || a == "true" || a == "yes") on = true;
+            else if (a == "off" || a == "0" || a == "false" || a == "no") on = false;
+            else {
+                reply = std::string("Usage: /") + name + " on, /" + name + " off, or /" + name + " alone to switch";
+                return -1;
+            }
+        }
+        setOption(option, on ? "True" : "False");
+        reply = std::string(label) + (on ? " on" : " off");
+        return on ? 1 : 0;
+    };
+    std::string reply;
+    if (SDL_strcasecmp(command, "cl_reflections") == 0) {
+        if (onOff("cl_reflections", "Client.Graphics.Reflections", "Water reflections", reply) == 1 && renderBit(18))
+            reply += " (they need Refractions on as well)";
+    } else if (SDL_strcasecmp(command, "cl_fps") == 0) {
+        if (onOff("cl_fps", "Client.Graphics.TrueFramerate", "True frame rate in the Performance Tracker", reply) == 0)
+            reply += " (the game's own averaged value)";
+    } else if (SDL_strcasecmp(command, "cl_fpscap") == 0) {
+        long cap = -1;
+        if (a.empty() || a == "off") cap = 0;
+        else {
+            char* end = nullptr;
+            const long v = std::strtol(a.c_str(), &end, 10);
+            if (end && *end == 0 && (v == 0 || (v >= 10 && v <= 1000))) cap = v;
+        }
+        if (cap < 0) reply = "Usage: /cl_fpscap <10 - 1000> (frames a second), or /cl_fpscap off";
+        else {
+            setOption("Client.Graphics.FrameRateCap", std::to_string(cap));
+            reply = cap > 0 ? "Frame rate capped at " + std::to_string(cap) + " frames a second" : std::string("Frame rate cap off");
+        }
+    } else if (SDL_strcasecmp(command, "cl_pvs") == 0) {
+        onOff("cl_pvs", "Client.Graphics.PVS", "Visibility sets (PVS)", reply);
+    } else if (SDL_strcasecmp(command, "cl_fxaa") == 0) {
+        onOff("cl_fxaa", "Client.Graphics.FXAA", "FXAA", reply);
+    } else if (SDL_strcasecmp(command, "cl_softparticles") == 0) {
+        onOff("cl_softparticles", "Client.Graphics.SoftParticles", "Soft particles", reply);
+    } else if (SDL_strcasecmp(command, "cl_hqterrain") == 0) {
+        if (onOff("cl_hqterrain", "Client.Graphics.HighQualityTerrain", "High-quality terrain", reply) == 1 && renderBit(19))
+            reply += " (it needs Deferred Lighting on as well)";
+    } else if (SDL_strcasecmp(command, "cl_aniso") == 0) {
+        int level = intOptionValue("Client.Graphics.AnisotropicFiltering", 0) > 1 ? 0 : 16;
+        if (!a.empty()) {
+            if (a == "off") level = 0;
+            else if (a == "0" || a == "1" || a == "2" || a == "4" || a == "8" || a == "16") level = std::atoi(a.c_str());
+            else level = -1;
+        }
+        if (level < 0) reply = "Usage: /cl_aniso 0, 2, 4, 8 or 16, or /cl_aniso alone to switch between off and 16";
+        else {
+            setOption("Client.Graphics.AnisotropicFiltering", std::to_string(level));
+            reply = level > 1 ? "Anisotropic filtering " + std::to_string(level) + "x" : std::string("Anisotropic filtering off");
+        }
+    }
+    else if (SDL_strcasecmp(command, "cl_bloom") == 0) {
+        int percent = intOptionValue("Client.Graphics.Bloom", 0) > 0 ? 0 : 100;
+        if (!a.empty()) {
+            char* end = nullptr;
+            const long v = std::strtol(a.c_str(), &end, 10);
+            if (a == "on") percent = 100;
+            else if (a == "off") percent = 0;
+            else if (end && *end == 0 && v >= 0 && v <= 400) percent = int(v);
+            else percent = -1;
+        }
+        if (percent < 0) reply = "Usage: /cl_bloom on, /cl_bloom off, /cl_bloom <0 - 400> (percent of the default strength), or /cl_bloom alone to switch";
+        else {
+            setOption("Client.Graphics.Bloom", std::to_string(percent));
+            reply = percent > 0 ? "Bloom " + std::to_string(percent) + "%" : std::string("Bloom off");
+            if (percent > 0 && renderBit(19)) reply += " (it needs Deferred Lighting on as well)";
+        }
+    }
+    else if (SDL_strcasecmp(command, "cl_reloadcameras") != 0 && SDL_strcasecmp(command, "cl_hue2test") != 0) {
+        // Not one of the game's own two nor an OpenRasa one: say so and list them (the game ignores it silently).
+        reply = std::string("Unknown command /") + command + ". OpenRasa settings: " + clientCommandList();
+    }
+    if (!reply.empty()) chatSystemMessage(reply);
     Py_RETURN_NONE;
 }
 
@@ -2103,7 +2535,7 @@ PyObject* saveScreenShot(PyObject*, PyObject*) {
         file = folder / name;
         ++screenshotCounter;
     } while (std::filesystem::is_regular_file(file, error));
-    const std::u8string u8 = file.u8string();
+    const auto u8 = file.u8string();   // std::u8string in C++20, std::string in C++17 (the XP build)
     screenshotPath.assign(u8.begin(), u8.end());
     screenshotFormat = bmp ? 0 : 1;
     Py_RETURN_TRUE;
@@ -2408,7 +2840,7 @@ net::GameStream gameStream;
 
 bool netLogging() {
     static const bool on = [] {
-        const char* v = std::getenv("OPENRASA_NETLOG");
+        const char* v = devEnv("OPENRASA_NETLOG");
         return v && *v == '1';
     }();
     return on;
@@ -2877,7 +3309,7 @@ PyObject* getLoginConfig(PyObject*, PyObject*) {
 PyObject* run(PyObject*, PyObject*) {
     // OPENRASA_PYTEST=<file.py> (tests): runs that script in __main__ once the client scripts have initialised (with
     // OPENRASA_EXIT_AT_RUN=1 the program then ends).
-    if (const char* test = std::getenv("OPENRASA_PYTEST"); test && *test) {
+    if (const char* test = devEnv("OPENRASA_PYTEST"); test && *test) {
         if (FILE* f = std::fopen(test, "r")) {
             PyRun_SimpleFile(f, test);
             std::fclose(f);
@@ -3085,17 +3517,51 @@ WorldGraphics worldGraphics() {
     // control; every Video Quality level switches it off, so it is on only when client.cfg says True (a missing key reads the
     // options manager's default, False - registerDefaultOptions runs before client.cfg is read).
     g.waterReflections = !renderBit(17);
+    g.rayShadows = rayShadowsOn;
+    g.rayView = rayViewOn;
+    g.rayReflections = rayReflectionsOn;
+    g.rayGlossy = rayGlossyOn;
+    g.raySky = raySkyOn;
+    g.rayGlow = rayGlowOn;
+    g.rayBounce = rayBounceOn;
+    g.rayQuality = rayQualityLevel;
+    g.rayGlowPower = float(rayGlowPowerPercent) / 100.0f;
+    g.rayPlacedLights = rayPlacedLightsOn;
     g.fakeShadows = !renderBit(23) && g.rqs.fakeShadows;
     // TerrainVisualizerClient::Submit (0x0072a7b0): the terrain effect's TechniqueMode = 1 (Terrain_Deferred_NormalGlowSpec) when the
     // view renders deferred (mode 5) and render settings bit 16 is set, else 0. Only /dl_hqt (quality level 6) writes bit 16.
-    g.terrainNormalGlowSpec = renderBit(16) && g.deferredLighting;   // FUN_007f0120: also the RQS flag + 0x167
+    // OpenRasa's extra: Client.Graphics.HighQualityTerrain turns it on without the debug command (/cl_hqterrain).
+    g.terrainNormalGlowSpec = (renderBit(16) || boolOptionValue("Client.Graphics.HighQualityTerrain", false)) && g.deferredLighting;   // FUN_007f0120: also the RQS flag + 0x167
+    g.bloom = std::clamp(float(intOptionValue("Client.Graphics.Bloom", 0)) / 100.0f, 0.0f, 4.0f);   // OpenRasa's extra (Renderer::setBloom)
+    g.bloomView = bloomDebugView;   // /dl_showbloom, /dl_showbloomsource (Renderer::setBloomView)
+    g.rayLightView = rayLightDebugView;   // /dl_showglowlight, /dl_showbouncelight (Renderer::setRayLightView)
+    g.darkRoom = darkRoomDebugView;       // /dl_darkroom (SceneView::darkRoom)
+    if (g.bloomView && g.bloom <= 0.0f) g.bloom = 1.0f;
+    g.pvs = boolOptionValue("Client.Graphics.PVS", false);   // OpenRasa's extra (SceneView::usePvs)
+    g.softParticles = boolOptionValue("Client.Graphics.SoftParticles", false) ? 1.0f : 0.0f;   // OpenRasa's extra: the longest fade (m)
+    g.anisotropy = intOptionValue("Client.Graphics.AnisotropicFiltering", 0);   // OpenRasa's extra (Renderer::setAnisotropy)
     g.disableLods = renderBit(7);
-    // ParseDLCommand's debug views (one at a time) and the debug functions' render / terrain bits.
-    if (renderBits[0] & 0x20000000u) g.debugView = 2;
-    else if (renderBits[1] & 1u) g.debugView = 3;
-    else if (renderBits[0] & 0x10000000u) g.debugView = 4;
-    else if (renderBits[0] & 0x80000000u) g.debugView = 5;
-    g.showLight = (renderBits[1] & 0x28u) != 0;
+    // ParseDLCommand's debug views and the debug functions' render / terrain bits.
+    if (renderBits[1] & 0xc0u) {
+        g.debugRenderMode = 2;
+        if (renderBits[1] & 0x40u) g.debugDisplayMode = 0;
+    }
+    if (renderBits[1] & 0x100u) {
+        g.debugRenderMode = 3;
+        g.debugDisplayMode = 1;
+    }
+    // FUN_007bfd10's order (the first bit set wins): showdepth 5, showdiffuse 3, shownormals 4, showspecpower 6, then word 1 bits 0 - 5
+    // = 7 .. 12.
+    if (renderBits[0] & 0x40000000u) g.displayDebug = 5;
+    else if (renderBits[0] & 0x10000000u) g.displayDebug = 3;
+    else if (renderBits[0] & 0x20000000u) g.displayDebug = 4;
+    else if (renderBits[0] & 0x80000000u) g.displayDebug = 6;
+    else
+        for (int b = 0; b < 6; ++b)
+            if (renderBits[1] & (1u << b)) {
+                g.displayDebug = 7 + b;
+                break;
+            }
     g.hideNonActors = renderBit(2);
     g.hideVfx = renderBit(3);
     g.noParticles = renderBit(10);
@@ -3105,6 +3571,8 @@ WorldGraphics worldGraphics() {
     // Anti-aliasing (see antiAliasingOptionChanged): the software pass while bit 6 is clear and no debug view holds the post-render slot
     // (word 0 bits 28 - 31, word 1 bits 0 - 8); the supersampling scale per axis with deferred lighting.
     g.softwareAntiAlias = !renderBit(6) && g.rqs.antiAlias && (renderBits[0] & 0xF0000000u) == 0 && (renderBits[1] & 0x1FFu) == 0;
+    // OpenRasa's FXAA: in place of the software anti-aliasing, with or without it (not over a debug view).
+    g.fxaa = boolOptionValue("Client.Graphics.FXAA", false) && (renderBits[0] & 0xF0000000u) == 0 && (renderBits[1] & 0x1FFu) == 0;
     g.multiSample = g.deferredLighting ? 0u : uint32_t(std::max(multiSampleCount, 0));
     g.superSampling = g.deferredLighting && superSamplingFactor > 1.0f ? std::clamp(std::sqrt(superSamplingFactor), 1.0f, 2.0f) : 1.0f;
     // FUN_007be1f0: the names Low / Medium / High (0x00d041ec) compared ignoring case; anything else is Medium (1).
@@ -3354,8 +3822,6 @@ void stopPython() {
     Py_XDECREF(optionsManager);
     config::releaseEngineConfigs();
     gameClient = optionsManager = nullptr;
-    if (const char* dump = std::getenv("OPENRASA_UIDUMP"); dump && *dump == '1')
-        std::fprintf(stderr, "Visible windows:\n%s", ui::manager().visibleWindows().c_str());
     ui::manager().unload();   // widgets hold Python objects
     world::shutdown();
     catalogs::shutdown();
@@ -3372,7 +3838,7 @@ void stopPython() {
 // "host:port", group 1, player 1, token 1) as a VoiceChatConnectInfo from the server would arrive; 3 s after that BeginSpeaking
 // (push-to-talk pressed) and EndSpeaking the talk time later (default 2000 ms). For a voice server without a squad behind it.
 void voiceTestStep() {
-    static const char* spec = std::getenv("OPENRASA_VOICETEST");
+    static const char* spec = devEnv("OPENRASA_VOICETEST");
     if (!spec) return;
     static uint64_t worldAt = 0;
     static int step = 0;
@@ -3433,6 +3899,7 @@ void frame(int msElapsed) {
     advanceEntityBodyBoneTrackers();
     noteSection("markers+trackers");
     runScheduledMethods();
+    installRayTracingChatCommands();
     noteSection("scheduled methods");
     catalogs::frame();
     noteSection("catalogs");
@@ -3460,7 +3927,7 @@ void postRender() {
 }
 bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quads) { return ui::renderUi(pixelWidth, pixelHeight, quads); }
 void renderUiCpu(int pixelWidth, int pixelHeight, std::vector<uint8_t>& rgba) { ui::renderUiCpu(pixelWidth, pixelHeight, rgba); }
-void renderScenes(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, std::vector<UiCanvas::Quad>& quads, float dt) {
+void renderScenes(gpu::CommandBuffer* commands, gpu::Device* device, std::vector<UiCanvas::Quad>& quads, float dt) {
     ui::renderScenes(commands, device, quads, dt);
 }
 // Logical units: the root's size over the screen's (the screen scale, FUN_00897190).
@@ -3512,7 +3979,7 @@ VideoRequest startupVideoMode(const std::string& root) {
         r.refreshRate = number("Client.Graphics.FullScreenRefreshRate", 0);
         r.vsync = true;
         r.vsyncOn = flag("Client.Graphics.VSync", true);
-        r.borderless = flag("Client.OpenRasa.BorderlessFullscreen", false);
+        r.borderless = flag("Client.Graphics.BorderlessFullscreen", false);
         r.windowedX = number("Client.Graphics.WindowedX", 0);
         r.windowedY = number("Client.Graphics.WindowedY", 0);
     } catch (const std::exception&) {
@@ -3547,7 +4014,6 @@ static void mouseLookCentre(float& x, float& y, int pixelWidth, int pixelHeight)
 }
 void mouseWheel(int notches, float x, float y, int pixelWidth, int pixelHeight, int modifiers) {
     mouseLookCentre(x, y, pixelWidth, pixelHeight);
-    if (std::getenv("OPENRASA_WHEELLOG")) std::printf("[wheel] %d at %.0f %.0f mouse look %d\n", notches, x, y, int(player::mouseLook()));
     int lx, ly;
     if (logical(x, y, pixelWidth, pixelHeight, lx, ly)) ui::inputMouseWheel(notches, lx, ly, modifiers);
 }
@@ -3629,6 +4095,7 @@ std::string stubReport() {
 }
 
 int videoQuality() { return videoQualityLevel; }
+int frameRateCap() { return frameRateCapValue(); }
 
 bool takeScreenshotRequest(std::string& path, int& format) {
     if (screenshotPath.empty()) return false;

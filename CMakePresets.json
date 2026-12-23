@@ -26,6 +26,28 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "release-d3d9",
+      "displayName": "Release, 32-bit Direct3D 9 (run from an x86 developer prompt: vcvarsamd64_x86.bat)",
+      "inherits": "base-vcpkg",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "VCPKG_TARGET_TRIPLET": "x86-windows",
+        "OPENRASA_RENDERER": "d3d9"
+      }
+    },
+    {
+      "name": "release-xp",
+      "displayName": "Release, Windows XP (32-bit Direct3D 9; configure from vcvarsall amd64_x86 10.0.17763.0 -vcvars_ver=14.16 - build.cmd xp)",
+      "inherits": "base-vcpkg",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "VCPKG_TARGET_TRIPLET": "x86-windows-xp",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/triplets",
+        "OPENRASA_RENDERER": "d3d9",
+        "OPENRASA_CXX_STANDARD": "17"
+      }
     }
   ]
 }

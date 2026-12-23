@@ -58,6 +58,7 @@ void setRegionAmbient(int audioSet, bool immediate);
 // The regions' music (RegionManagerClient TransitionMusicTrack -> MusicManager::SetMusicTracks): flag = some region at the camera has
 // enabledFlags bit 3, audioSet its music set; played, then replayed after 60 - 93 s of silence; changed with a 5000 ms fade.
 void setRegionMusic(bool flag, int audioSet, bool immediate);
+void setWindowShown(bool shown);           // muted while the window is minimised or hidden (GameClient FUN_004d2ae0)
 float masterGain();                        // Client.Audio.MasterVolume, 0 with audio off (movies: MoviePlayer.h)                // once a frame: tracks that ended, the silences between looping tracks
 // Whether the audio manager is running (audio on and the device open; GameClient + 0x238 with + 0x108 set) - voice chat needs it.
 bool running();

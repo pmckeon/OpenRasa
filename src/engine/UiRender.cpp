@@ -1,7 +1,13 @@
+#include <unordered_map>
+#include <unordered_set>
+#include <functional>
+#include <map>
 // UiRender.cpp - see UiRender.h.
 #include "UiRender.h"
+#include "DevEnv.h"
+#include "Gpu.h"
 
-#include "../scene/Renderer.h"
+#include "Renderer.h"
 #include "EntityBody.h"
 
 #include "UiCanvas.h"
@@ -155,24 +161,69 @@ struct LiveState {
 // A fingerprint of everything snapshot() and collect() read from the widgets, other than the animations' clocks: when it is the same
 // as the last snapshot's, that snapshot is still right and only its animation times need refreshing. Keep it in step with them.
 struct Fingerprint {
-    uint64_t h = 1469598103934665603ull;
-    void add(uint64_t v) {
-        h ^= v;
-        h *= 1099511628211ull;
+    // Four FNV-1a-style lanes taking the values in turn, folded together at the end: each lane step is a bijection for a given word, so
+    // a change in any one word still always shows, and the four multiply chains run in parallel (one serial chain over every widget's
+    // ~60 values was ~0.35 ms a frame at Alia Das). A 32-bit build uses 32-bit lanes and takes a 64-bit value as two words: a 64-bit
+    // multiply there is a call (__allmul), which made the walk the XP build's largest main-thread cost.
+#if UINTPTR_MAX > 0xffffffffu
+    using Word = uint64_t;
+    static constexpr Word prime = 1099511628211ull;
+    Word lane[4] = {1469598103934665603ull, 0x9e3779b97f4a7c15ull, 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull};
+#else
+    using Word = uint32_t;
+    static constexpr Word prime = 16777619u;
+    Word lane[4] = {2166136261u, 0x9e3779b9u, 0xc2b2ae3du, 0x27d4eb4fu};
+#endif
+    uint32_t next = 0;
+    void step(Word v) {
+        Word& l = lane[next++ & 3];
+        l ^= v;
+        l *= prime;
     }
-    // Strings eight bytes a step (each step is a bijection of the hash for a given word, so a change in any one word always shows).
+    void add(uint64_t v) {
+#if UINTPTR_MAX > 0xffffffffu
+        step(v);
+#else
+        step(Word(v));
+        if (v >> 32) step(Word(v >> 32));   // a small value takes one step (the count of steps is in value(), so no ambiguity)
+        else ++next;
+#endif
+    }
+    uint64_t value() const {
+#if UINTPTR_MAX > 0xffffffffu
+        uint64_t h = 1469598103934665603ull;
+        for (const Word l : lane) {
+            h ^= l;
+            h *= prime;
+        }
+        h ^= next;
+        h *= prime;
+        return h;
+#else
+        // two 32-bit chains over the lanes in opposite orders make the 64-bit value
+        uint32_t a = 2166136261u, b = 0x811c9dc5u ^ 0x5bd1e995u;
+        for (int i = 0; i < 4; ++i) {
+            a = (a ^ lane[i]) * prime;
+            b = (b ^ lane[3 - i]) * 0x01000193u * 0x9e3779b1u;
+        }
+        a = (a ^ next) * prime;
+        b = (b ^ next) * 0x9e3779b1u;
+        return (uint64_t(a) << 32) | b;
+#endif
+    }
+    // Strings a word a step (each step is a bijection of the hash for a given word, so a change in any one word always shows).
     void addBytes(const void* data, size_t n) {
-        add(n);
+        add(uint64_t(n));
         const char* p = static_cast<const char*>(data);
-        for (; n >= 8; p += 8, n -= 8) {
-            uint64_t v;
-            std::memcpy(&v, p, 8);
-            add(v);
+        for (; n >= sizeof(Word); p += sizeof(Word), n -= sizeof(Word)) {
+            Word v;
+            std::memcpy(&v, p, sizeof v);
+            step(v);
         }
         if (n) {
-            uint64_t v = 0;
+            Word v = 0;
             std::memcpy(&v, p, n);
-            add(v);
+            step(v);
         }
     }
     void add(const std::string& s) { addBytes(s.data(), s.size()); }
@@ -252,8 +303,9 @@ void ownFingerprint(const Widget* w, Fingerprint& f) {
 void fingerprint(const Widget* w, Fingerprint& f, FingerprintWalk& walk) {
     Fingerprint own;
     ownFingerprint(w, own);
-    f.add(own.h);
-    walk.owns.push_back(own.h);
+    const uint64_t ownHash = own.value();
+    f.add(ownHash);
+    walk.owns.push_back(ownHash);
     walk.structure.add(uint64_t(reinterpret_cast<uintptr_t>(w)));
     walk.structure.add(w->visible);
     walk.structure.add(w->children.size());
@@ -371,12 +423,13 @@ void sign(const tr::XmlNode& n, const std::map<const tr::XmlNode*, std::string>&
 
 // OPENRASA_UITIMING=1: per frame, the snapshot's and the drawing's milliseconds.
 size_t cacheHits = 0, cacheMisses = 0;   // the quad cache's last render (timing)
+std::string uiPath;   // the path the last update took (timing)
 void timing(uint64_t start, uint64_t built, uint64_t end, int drawn) {
-    static const bool on = std::getenv("OPENRASA_UITIMING") != nullptr;
+    static const bool on = devEnv("OPENRASA_UITIMING") != nullptr;
     if (!on) return;
     const double f = 1000.0 / double(SDL_GetPerformanceFrequency());
-    std::fprintf(stderr, "[ui timing] snapshot %.2f ms, %s %.2f ms (cache hits %zu misses %zu)\n", (built - start) * f,
-                 drawn ? "drawn" : "unchanged", (end - built) * f, cacheHits, cacheMisses);
+    std::fprintf(stderr, "[ui timing] snapshot %.2f ms, %s %.2f ms (cache hits %zu misses %zu) %s\n", (built - start) * f,
+                 drawn ? "drawn" : "unchanged", (end - built) * f, cacheHits, cacheMisses, uiPath.c_str());
 }
 
 struct State {
@@ -527,19 +580,195 @@ float glyphAdvanceLogical(const std::string& fontId, char16_t c) {
     return float(s.canvas.glyphAdvance(fontId, c, sy)) / sx;
 }
 
+float uiScaleY() {
+    State& s = state();
+    const Widget* root = manager().root();
+    return root && s.height > 0 && root->height > 0 ? float(s.height) / float(root->height) : 1.0f;
+}
+
 float uiScaleX() {
     State& s = state();
     const Widget* root = manager().root();
     return root && s.width > 0 && root->width > 0 ? float(s.width) / float(root->width) : 1.0f;
 }
 
-// OPENRASA_NOQUADCACHE=1 (diagnostics): every frame draws every window's quads.
-static bool quadCacheOn() {
-    static const bool off = std::getenv("OPENRASA_NOQUADCACHE") != nullptr;
-    return !off;
+// renderUiQuads' partial path (see there). Returns false (nothing changed yet) when the change needs a full rebuild.
+static bool partialRebuild(State& s, Widget* root, FingerprintWalk& walk, uint64_t start, std::vector<UiCanvas::Quad>& quads) {
+    tr::XmlNode& widgets = s.snapshot.widgets;
+    std::unordered_map<const tr::XmlNode*, const Widget*> nodeWidget;
+    std::unordered_map<const Widget*, uint64_t> oldOwn;
+    std::unordered_map<const Widget*, tr::XmlNode*> widgetNode;
+    std::unordered_map<const Widget*, bool> oldAnimated;
+    nodeWidget.reserve(s.pairs.size());
+    oldOwn.reserve(s.pairs.size());
+    widgetNode.reserve(s.pairs.size());
+    for (size_t i = 0; i < s.pairs.size() && i < s.owns.size(); ++i) {
+        nodeWidget[s.pairs[i].second] = s.pairs[i].first;
+        oldOwn[s.pairs[i].first] = s.owns[i];
+        widgetNode[s.pairs[i].first] = s.pairs[i].second;
+        oldAnimated[s.pairs[i].first] = i < s.animatedPairs.size() && s.animatedPairs[i];
+    }
+    auto attributeIs = [](const tr::XmlNode& n, const char* key, const char* value) {
+        for (const auto& [k, v] : n.attributes)
+            if (k == key) return v == value;
+        return false;
+    };
+    // The change roots: the highest widgets whose visibility or children differ from their node's.
+    std::vector<std::pair<const Widget*, tr::XmlNode*>> roots;
+    std::function<void(const Widget*, tr::XmlNode&)> find = [&](const Widget* w, tr::XmlNode& n) {
+        const bool wasVisible = attributeIs(n, "visible", "true");
+        bool differs = w->visible != wasVisible;
+        if (!differs && w->visible) {
+            differs = n.children.size() != w->children.size();
+            for (size_t i = 0; !differs && i < n.children.size(); ++i) {
+                const auto it = nodeWidget.find(&n.children[i]);
+                differs = it == nodeWidget.end() || it->second != w->children[i].get();
+            }
+        }
+        if (differs) {
+            roots.emplace_back(w, &n);
+            return;
+        }
+        if (w->visible)
+            for (size_t i = 0; i < n.children.size(); ++i) find(w->children[i].get(), n.children[i]);
+    };
+    for (size_t i = 0; i < root->children.size(); ++i) {
+        const auto it = nodeWidget.find(&widgets.children[i]);
+        if (it == nodeWidget.end() || it->second != root->children[i].get()) return false;
+        find(root->children[i].get(), widgets.children[i]);
+    }
+    if (roots.empty()) return false;
+    // The widgets the roots' new subtrees hold, and the new walk's order (the fingerprint walk's: hidden widgets' children left out).
+    std::unordered_set<const Widget*> fresh;
+    std::function<void(const Widget*)> under = [&](const Widget* w) {
+        fresh.insert(w);
+        if (w->visible)
+            for (const auto& c : w->children) under(c.get());
+    };
+    for (const auto& r : roots) under(r.first);
+    std::vector<const Widget*> order;
+    order.reserve(walk.owns.size());
+    std::function<void(const Widget*)> walkOrder = [&](const Widget* w) {
+        order.push_back(w);
+        if (w->visible)
+            for (const auto& c : w->children) walkOrder(c.get());
+    };
+    for (const auto& c : root->children) walkOrder(c.get());
+    if (order.size() != walk.owns.size()) return false;
+    // Elsewhere: widgets whose own state changed, under the same rules as the path above (all checked before anything is touched).
+    std::vector<size_t> changed;
+    for (size_t i = 0; i < order.size(); ++i) {
+        const Widget* w = order[i];
+        if (fresh.count(w)) continue;
+        const auto old = oldOwn.find(w);
+        if (old == oldOwn.end()) return false;
+        if (old->second == walk.owns[i]) continue;
+        if (w->kind == Kind::EditBox || w->kind == Kind::PasswordBox || w->kind == Kind::MultiLineEditBox || w->kind == Kind::SceneView ||
+            w->kind == Kind::Movie || isAnimated(w) != oldAnimated[w])
+            return false;
+        changed.push_back(i);
+    }
+    LiveState& live = s.live;
+    for (const auto& [w, n] : roots) {
+        invalidateCached(live, s.quadCache, *n);
+        // The old subtree's nodes: their live state and cache entries go with them.
+        std::unordered_set<const tr::XmlNode*> gone;
+        std::vector<const tr::XmlNode*> stack{n};
+        while (!stack.empty()) {
+            const tr::XmlNode* d = stack.back();
+            stack.pop_back();
+            gone.insert(d);
+            for (const tr::XmlNode& c : d->children) stack.push_back(&c);
+        }
+        for (const tr::XmlNode* d : gone) {
+            live.texts.erase(d);
+            live.editTexts.erase(d);
+            live.toggled.erase(d);
+            live.widgetAnimTimes.erase(d);
+            live.bitmapAnimTimes.erase(d);
+            live.sceneViews.erase(d);
+            live.movies.erase(d);
+            live.window.erase(d);
+            live.sampled.erase(d);
+            s.canvas.invalidateNodeCache(d);
+            if (d != n) s.quadCache.entries.erase(d);
+        }
+        live.animated.erase(std::remove_if(live.animated.begin(), live.animated.end(), [&](const auto& a) { return gone.count(a.first) != 0; }),
+                            live.animated.end());
+        for (auto it = live.editNodes.begin(); it != live.editNodes.end();)
+            it = gone.count(it->second) ? live.editNodes.erase(it) : std::next(it);
+        if (gone.count(live.hovered)) live.hovered = nullptr;
+        if (gone.count(live.pushed)) live.pushed = nullptr;
+        if (gone.count(live.focused)) live.focused = nullptr;
+        snapshot(w, *n);
+        collect(w, *n, live, s.canvas);
+    }
+    for (const size_t i : changed) {
+        const Widget* w = order[i];
+        const auto found = widgetNode.find(w);
+        if (found == widgetNode.end()) continue;
+        tr::XmlNode* n = found->second;
+        snapshot(w, *n, false);
+        s.canvas.invalidateNodeCache(n);
+        if (w->kind == Kind::Text || w->kind == Kind::RichText) live.texts[n] = utf8(displayText(const_cast<Widget*>(w)));
+        if (live.hovered == n) live.hovered = nullptr;
+        if (live.pushed == n) live.pushed = nullptr;
+        if (w->highlighted) live.hovered = n;
+        if (w->pushed) live.hovered = live.pushed = n;
+        if (w->toggled) live.toggled.insert(n);
+        else live.toggled.erase(n);
+        invalidateCached(live, s.quadCache, *n);
+    }
+    live.window.clear();
+    {
+        std::vector<const tr::XmlNode*> chain;
+        for (const tr::XmlNode& c : widgets.children) mapWindows(c, chain, 1, s.quadCache.minDepth, s.quadCache.maxDepth, live.window);
+    }
+    s.pairs.clear();
+    s.pairs.reserve(walk.owns.size());
+    for (size_t i = 0; i < root->children.size(); ++i) pairUp(root->children[i].get(), widgets.children[i], s.pairs);
+    s.animatedPairs.resize(s.pairs.size());
+    for (size_t i = 0; i < s.pairs.size(); ++i) s.animatedPairs[i] = isAnimated(s.pairs[i].first);
+    s.owns = std::move(walk.owns);
+    s.signature.clear();
+    std::vector<const tr::XmlNode*> moved;
+    refreshAnimTimes(live, s.canvas, &moved);
+    for (const tr::XmlNode* n : moved) invalidateCached(live, s.quadCache, *n);
+    std::string anim = refreshAnimTimes(live, s.canvas);
+    if (s.canvas.animating()) anim += "animating " + std::to_string(manager().clockMs);
+    s.animSig = std::move(anim);
+    const uint64_t built = SDL_GetPerformanceCounter();
+    uiPath = "partial roots " + std::to_string(roots.size()) + " changed " + std::to_string(changed.size());
+    UiCanvas::Options options = optionsFor(s, s.width, s.height);
+    options.quads = &quads;
+    options.quadCache = &s.quadCache;
+    std::vector<uint8_t> none;
+    s.canvas.render({}, options, none);
+    cacheHits = s.quadCache.hits;
+    cacheMisses = s.quadCache.misses;
+    timing(start, built, SDL_GetPerformanceCounter(), 1);
+    return true;
 }
 
+static bool renderUiQuads(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quads);
+
+// TRUIBackgroundMask (the window wires, the login panel's ghost logo and skull symbols) is lit around the mouse, so its quads follow the
+// mouse every frame. A move alone changes no widget: the frame's quads (kept from the last drawn frame, or replayed from the quad cache)
+// would keep the mouse of the frame they were made in - the login screen's glow never followed the mouse (user report, 2026-12-04).
+// The radar's mask (radarMask) is placed by the radar window, not the mouse.
 bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quads) {
+    const bool drawn = renderUiQuads(pixelWidth, pixelHeight, quads);
+    const Widget* root = manager().root();
+    if (root && root->width > 0 && root->height > 0) {
+        const float x = float(manager().mouseX) * float(pixelWidth) / float(root->width);
+        const float y = float(manager().mouseY) * float(pixelHeight) / float(root->height);
+        for (UiCanvas::Quad& q : quads)
+            if (q.mouseMask && !q.radarMask) q.mouseX = x, q.mouseY = y;
+    }
+    return drawn;
+}
+
+static bool renderUiQuads(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quads) {
     State& s = state();
     Widget* root = manager().root();
     if (!root) {
@@ -573,7 +802,7 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
         if (s.canvas.animating()) a += "animating " + std::to_string(manager().clockMs);
         return a;
     };
-    if (!manager().displayStats && s.fingerprint != 0 && print.h == s.fingerprint && pixelWidth == s.width && pixelHeight == s.height) {
+    if (!manager().displayStats && s.fingerprint != 0 && print.value() == s.fingerprint && pixelWidth == s.width && pixelHeight == s.height) {
         std::string anim = animState();
         const uint64_t built = SDL_GetPerformanceCounter();
         if (anim == s.animSig) {
@@ -581,12 +810,13 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
             return false;
         }
         s.animSig = std::move(anim);
+        uiPath = "anim-only";
         std::vector<const tr::XmlNode*> changed;
         refreshAnimTimes(s.live, s.canvas, &changed);
         for (const tr::XmlNode* n : changed) invalidateCached(s.live, s.quadCache, *n);
         UiCanvas::Options options = optionsFor(s, pixelWidth, pixelHeight);
         options.quads = &quads;
-        options.quadCache = quadCacheOn() ? &s.quadCache : nullptr;
+        options.quadCache = &s.quadCache;
         std::vector<uint8_t> none;
         s.canvas.render({}, options, none);
         cacheHits = s.quadCache.hits;
@@ -596,8 +826,7 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
     }
     // The same widgets in the same shape (the usual change: something moved, a text or a colour changed): only the elements whose own
     // state changed are rewritten, and only the cached subtrees holding them are drawn again.
-    static const bool noIncremental = std::getenv("OPENRASA_NOINCREMENTALUI") != nullptr;   // diagnostics: always the full rebuild
-    if (!noIncremental && !manager().displayStats && s.fingerprint != 0 && walk.structure.h == s.structure && walk.owns.size() == s.owns.size() &&
+    if (!manager().displayStats && s.fingerprint != 0 && walk.structure.value() == s.structure && walk.owns.size() == s.owns.size() &&
         walk.owns.size() == s.pairs.size() && pixelWidth == s.width && pixelHeight == s.height) {
         std::vector<size_t> changed;
         bool simple = true;
@@ -610,6 +839,9 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
                 simple = false;
             changed.push_back(i);
         }
+        uiPath = simple ? "incremental" : "full(not simple)";
+        for (size_t k = 0; k < changed.size() && k < 6; ++k) uiPath += " " + s.pairs[changed[k]].first->uiid;
+        uiPath += " n=" + std::to_string(changed.size());
         if (simple) {
             LiveState& live = s.live;
             for (const size_t i : changed) {
@@ -628,7 +860,7 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
                 invalidateCached(live, s.quadCache, n);
             }
             s.owns = std::move(walk.owns);
-            s.fingerprint = print.h;
+            s.fingerprint = print.value();
             s.signature.clear();             // the full path's text signature is no longer the drawn one
             std::vector<const tr::XmlNode*> moved;
             refreshAnimTimes(s.live, s.canvas, &moved);
@@ -641,7 +873,7 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
             }
             UiCanvas::Options options = optionsFor(s, pixelWidth, pixelHeight);
             options.quads = &quads;
-            options.quadCache = quadCacheOn() ? &s.quadCache : nullptr;
+            options.quadCache = &s.quadCache;
             std::vector<uint8_t> none;
             s.canvas.render({}, options, none);
             cacheHits = s.quadCache.hits;
@@ -650,8 +882,19 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
             return true;
         }
     }
-    s.fingerprint = manager().displayStats ? 0 : print.h;
-    s.structure = walk.structure.h;
+    uiPath = "full";
+    // The shape changed (a widget shown, hidden, added or removed - the target's overhead info flips every frame or two while the
+    // player walks and turns): only the subtrees that changed are taken again, the live state and caches of their old nodes let go,
+    // and only the cached windows holding them drawn again. A full rebuild (snapshot ~4 ms, every window's quads ~6 ms on this PC)
+    // made walking while turning stutter on the XP build. The rest as the path above: changed own state node by node.
+    if (!manager().displayStats && s.fingerprint != 0 && pixelWidth == s.width && pixelHeight == s.height &&
+        s.snapshot.widgets.children.size() == root->children.size() && partialRebuild(s, root, walk, start, quads)) {
+        s.fingerprint = print.value();
+        s.structure = walk.structure.value();
+        return true;
+    }
+    s.fingerprint = manager().displayStats ? 0 : print.value();
+    s.structure = walk.structure.value();
     s.owns = std::move(walk.owns);
     s.canvas.invalidateNodeCache();   // the snapshot's nodes are rewritten below
     // <Widgets> holds the root window's children (the root itself is the engine's).
@@ -705,19 +948,12 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
         timing(start, built, SDL_GetPerformanceCounter(), 0);
         return false;
     }
-    if (static const bool diffLog = std::getenv("OPENRASA_UISIGDIFF") != nullptr; diffLog) {   // what made this frame draw
-        size_t k = 0;
-        while (k < signature.size() && k < s.signature.size() && signature[k] == s.signature[k]) ++k;
-        const size_t from = k > 80 ? k - 80 : 0;
-        std::fprintf(stderr, "[ui sigdiff] at %zu/%zu: ...%s | was ...%s\n", k, signature.size(), signature.substr(from, 320).c_str(),
-                     k < s.signature.size() ? s.signature.substr(from, 320).c_str() : "");
-    }
     s.signature = std::move(signature);
     s.width = pixelWidth;
     s.height = pixelHeight;
     UiCanvas::Options options = optionsFor(s, pixelWidth, pixelHeight);
     options.quads = &quads;
-    options.quadCache = quadCacheOn() ? &s.quadCache : nullptr;
+    options.quadCache = &s.quadCache;
     std::vector<uint8_t> none;
     s.canvas.render({}, options, none);
     cacheHits = s.quadCache.hits;
@@ -726,7 +962,7 @@ bool renderUi(int pixelWidth, int pixelHeight, std::vector<UiCanvas::Quad>& quad
     return true;
 }
 
-void renderScenes(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, std::vector<UiCanvas::Quad>& quads, float dt) {
+void renderScenes(gpu::CommandBuffer* commands, gpu::Device* device, std::vector<UiCanvas::Quad>& quads, float dt) {
     State& s = state();
     for (UiCanvas::Quad& q : quads) {
         if (q.movie) {
@@ -753,12 +989,22 @@ void renderScenes(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, std::ve
         const auto it = s.live.sceneViews.find(q.scene);
         if (it == s.live.sceneViews.end()) continue;
         Widget* w = it->second;
-        scene::SceneSettings settings = w->scene;
+        // An unbuffered SceneView (the front-end backdrop, BkgdView) is a gfxView the engine renders straight into its rectangle of the
+        // frame: whatever alpha its draws leave does not matter. Here the view is an image the UI draws, so it goes in opaque - with the
+        // usual blending the D3D9 build's view (the game's own pixel shaders write texture alpha) showed a dark line along every cut-out
+        // edge the far plate left half transparent (the login skyline, user report 2026-11-30: colour x alpha over the black behind it).
+        // A buffered view (portraits, gfxBufferedView: a texture the UI draws) keeps its alpha.
+        if (!w->sceneBuffered) q.blend = 3;
+        scene::SceneSettings settings = *w->scene;
         settings.hasPreview = entityBodySnapshot(settings.previewEntity, settings.preview);   // the preview body as it is now
         if (settings.bodies.empty() && !settings.hasPreview) continue;
-        if (!w->sceneRenderer) w->sceneRenderer = std::make_shared<scene::SceneWidget>(device, assets());
+        if (!w->sceneRenderer) {
+            w->sceneRenderer = std::make_shared<scene::SceneWidget>(device, assets());
+            manager().sceneOwners.insert(w);
+        }
         // A buffered view keeps its image until its interval has run (FUN_0068a680) or its size changes (FUN_0068a4c0).
         const uint64_t now = SDL_GetTicks();
+        w->sceneUsedAt = now;
         w->sceneSkipped += dt;
         if (w->sceneBuffered && w->sceneImage && w->sceneDrawnW == q.rect.width() && w->sceneDrawnH == q.rect.height() &&
             uint32_t(now - w->sceneDrawnAt) < w->sceneInterval) {
@@ -767,16 +1013,35 @@ void renderScenes(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, std::ve
         }
         q.texture = w->sceneRenderer->render(commands, settings, q.rect.width(), q.rect.height(), w->sceneSkipped);
         // The view's camera and projection as the drawing left them (UpdateCameraToHead).
-        w->scene.camera = settings.camera;
-        w->scene.orthographic = settings.orthographic;
-        w->scene.ortho = settings.ortho;
-        w->scene.orthoForWidth = settings.orthoForWidth;
-        w->scene.orthoForHeight = settings.orthoForHeight;
+        w->scene->camera = settings.camera;
+        w->scene->orthographic = settings.orthographic;
+        w->scene->ortho = settings.ortho;
+        w->scene->orthoForWidth = settings.orthoForWidth;
+        w->scene->orthoForHeight = settings.orthoForHeight;
         w->sceneSkipped = 0;
-        w->sceneImage = q.texture;
+        // OpenRasa: an image drawn before the view's models have loaded (or before UpdateCameraToHead could frame the head) is not
+        // kept - the next frame draws again. The game's portrait (headshot.py: RenderStaticImage(True) = drawn once and never again
+        // below video quality 4) shows an NPC whose model the world has already loaded; this view loads its own copy in the
+        // background, so its first image was empty and stayed so (the XP VM at its lowest settings showed no target portraits).
+        w->sceneImage = w->sceneRenderer->complete() ? q.texture : nullptr;
         w->sceneDrawnAt = now;
         w->sceneDrawnW = q.rect.width();
         w->sceneDrawnH = q.rect.height();
+    }
+    // A scene view not drawn for 10 s lets its renderer go: each view has its own scene - copies of the models and textures it shows
+    // and, in the d3d9 build, its own renderer with its own texture cache - which otherwise stayed for the session (the character
+    // select backdrop and mannequin while in the world, every portrait's last NPC). The game's views share the asset manager, whose
+    // unlocked assets go at the next flush. Drawn again, the view loads afresh (a buffered portrait waits for it: SceneWidget::complete).
+    const uint64_t now = SDL_GetTicks();
+    for (auto it = manager().sceneOwners.begin(); it != manager().sceneOwners.end();) {
+        Widget* w = *it;
+        if (w->sceneRenderer && now - w->sceneUsedAt < 10000) {
+            ++it;
+            continue;
+        }
+        w->sceneRenderer.reset();
+        w->sceneImage = nullptr;
+        it = manager().sceneOwners.erase(it);
     }
 }
 

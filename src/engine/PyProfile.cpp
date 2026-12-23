@@ -1,5 +1,6 @@
 // PyProfile.cpp - see PyProfile.h.
 #include "PyProfile.h"
+#include "DevEnv.h"
 
 #include <Python.h>
 #include <frameobject.h>
@@ -92,7 +93,7 @@ void dump(const char* title, std::map<std::string, Entry>& table, bool bySelf) {
 }  // namespace
 
 bool enabled() {
-    static const bool on = std::getenv("OPENRASA_PYPROF") != nullptr;
+    static const bool on = devEnv("OPENRASA_PYPROF") != nullptr;
     return on;
 }
 

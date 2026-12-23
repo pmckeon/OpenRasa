@@ -1,5 +1,8 @@
 // World.cpp - see World.h.
 #include "World.h"
+#include "DevEnv.h"
+#include "CrashLog.h"
+#include "Gpu.h"
 
 #include <unordered_set>
 
@@ -16,9 +19,12 @@
 #include "BoostEnum.h"
 #include "PyCppObject.h"
 
-#include "../scene/Renderer.h"
+#include "Renderer.h"
 #include "../scene/SceneView.h"
 #include "../scene/SceneWidget.h"
+#if OPENRASA_RENDERER_D3D9
+#include "../gpu/GpuD3D9.h"
+#endif
 
 #include "assetlibrary.h"
 #include "gamedata.h"
@@ -56,8 +62,11 @@ struct State {
     bool regionTransition = false;
     std::string regionSky, regionEnvironmentMap;
     bool recordPending = false;                // the renderer's thread is recording the last render() (finishRender)
+    bool framePending = false;                 // one frame behind: render() queued a frame kick() has not started yet
+    gpu::Texture* recordedTarget = nullptr;    // one frame behind: the target the last kick()'s recording draws into
     int sceneWidth = 0, sceneHeight = 0;       // the last render()'s scene size (supersampled: larger than the frame)
     bool softwareAntiAlias = false;            // the last render() wants the software anti-aliasing pass
+    bool fxaa = false;                         // ... and OpenRasa's FXAA in its place
     std::vector<render::ScreenFilterPass::Filter> screenFilters;   // the last render()'s SCRF filters
     bool terrainAdded = false;                 // World.AddTerrain .. ClearWalkableSurfaces
     bool terrainForceFullUpdate = false;       // the visualizer's kBaseFlag_ForceFullUpdate (1): a new visualizer each AddTerrain
@@ -72,7 +81,7 @@ struct State {
     };
     std::map<int32_t, ClassInfo> classes;
     // The picture.
-    SDL_GPUDevice* device = nullptr;
+    gpu::Device* device = nullptr;
     std::unique_ptr<::Renderer> renderer;
     std::unique_ptr<tr::MapBundle> map;
     std::unique_ptr<::SceneView> view;
@@ -231,6 +240,7 @@ PyObject* none2(PyObject*, PyObject*) { return none(); }
 bool asyncLoads = true;
 std::vector<bool> asyncStack;
 void finishLoads() {
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     State& s = state();
     if (s.view)
         while (!s.view->modelsSettled()) {
@@ -283,6 +293,7 @@ PyObject* endMapLoad(PyObject*, PyObject*) {
 
 // gameclient.NumLoadsPending(bool): the map's models still loading.
 PyObject* numLoadsPending(PyObject*, PyObject* args) {
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     PyObject* flag = nullptr;
     if (!PyArg_ParseTuple(args, "|O:NumLoadsPending", &flag)) return nullptr;
     const State& s = state();
@@ -346,7 +357,7 @@ void buildScene(State::Build& b) {
         const float at[3] = {p.x, p.y, p.z};
         player::packageCameraShake(at, nearDist, nearMag, farDist, farMag);
     };
-    if (!std::getenv("OPENRASA_NOPKGSOUNDS")) v.setSoundHooks(std::move(sounds));   // diagnostic: package sounds off
+    if (!devEnv("OPENRASA_NOPKGSOUNDS")) v.setSoundHooks(std::move(sounds));   // diagnostic: package sounds off
     tr::GameData* g = gameData();
     std::vector<std::pair<int32_t, std::string>> skies, environmentMaps;
     for (const tr::MapRegion& r : b.map->map.regions) {
@@ -397,10 +408,11 @@ void joinBuild() {
 }
 
 // True when the scene for the current map is ready; starts or polls the worker otherwise.
-bool buildView(SDL_GPUDevice* device) {
+bool buildView(gpu::Device* device) {
     State& s = state();
-    if (s.view && s.viewMap == s.mapName) return true;
+    if (s.view && s.viewMap == s.mapName) return true;   // nothing changes (every frame: no wait for the recording)
     if (!s.error.empty() && s.viewMap == s.mapName) return false;
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     if (s.build) {
         if (!s.build->done) return false;
         s.build->thread.join();
@@ -417,6 +429,17 @@ bool buildView(SDL_GPUDevice* device) {
                     to = tr::Vec3{b[0], b[1], b[2]};
                     return hit;
                 });
+            if (s.view)
+                // The gfxBody pick callback (0x00815d50) for the reticle / camera picks: FUN_00510c00 installs it on a body whose model
+                // has walkable surfaces unless the body is a water body or a static body with a refraction piece; the callback tests the
+                // entity's first walkable surface (FUN_00922c60) and a miss is no hit - the body's pieces are not picked. VERIFIED by the
+                // camera at Chaukas Robotics (tabula_rasa.1 / .2.trace): against the room's walkable surface the camera stops where
+                // retail's does (3.37 / 3.58 m against 3.43 / 3.65), against its pieces 0.4 - 0.5 m further back.
+                s.view->setSurfacePick([](uint64_t id, bool refractive, const tr::Vec3& o, const tr::Vec3& d, float length, float& fraction) {
+                    if (entityBodyWaterBody(id)) return -1;
+                    if (refractive && (entityBodyBaseFlags(id) & 0x4u)) return -1;
+                    return state().collision.firstSurfaceRay(id, collision::V3{o.x, o.y, o.z}, collision::V3{d.x, d.y, d.z}, length, fraction) == 1 ? 1 : 0;
+                });
             applyAllStatic();
         }
         s.build.reset();
@@ -429,11 +452,14 @@ bool buildView(SDL_GPUDevice* device) {
     s.collision.clear();
     s.collision.setTerrain(nullptr);
     s.collisionMeshes.clear();
-    if (!s.renderer) s.renderer = std::make_unique<::Renderer>(device);
+    if (!s.renderer) s.renderer = createRenderer(device);
     s.build = std::make_unique<State::Build>();
     s.build->mapName = s.mapName;
     State::Build* b = s.build.get();
-    b->thread = std::thread([b] { buildScene(*b); });
+    b->thread = std::thread([b] {
+        std::set_terminate(engine::logTerminate);
+        buildScene(*b);
+    });
     return false;
 }
 
@@ -491,21 +517,22 @@ collision::Node nodeOf(const Mat4& m) {
     return n;
 }
 
-// Builds the body; false when it has no collision shape (role set to 1) or it is gone.
+// Builds the body into out (its volumes' storage reused: the dynamic bodies are rebuilt every frame); false when it has no collision
+// shape (role set to 1) or it is gone - out is then left part written. Only the bones with a volume get their node (the queries read no
+// other's: their slots keep the volumes in bone order).
 bool buildCollisionBody(uint64_t id, collision::Body& out) {
     State& s = state();
-    BodyCollision info;
+    static thread_local BodyCollision info;   // its mesh string's storage kept
     if (!s.view || !entityBodyCollision(id, info)) return false;
-    struct Bone {
-        Mat4 bind = identityMatrix();
-        collision::BodyVolume volume;
-    };
-    std::vector<Bone> bones;
+    static thread_local std::vector<Mat4> binds;
+    binds.clear();
+    std::vector<collision::BodyVolume>& volumes = out.volumes;
+    volumes.clear();
     const std::vector<Mat4>* posed = info.isStatic ? nullptr : s.view->scriptBodyPosedBones(id);
     for (const ::SceneView::CollisionBone& b : s.view->collisionBonesOf(info.mesh)) {
-        Bone bone;
-        bone.bind = posed && bones.size() < posed->size() ? (*posed)[bones.size()] : b.bind;
-        collision::BodyVolume& v = bone.volume;
+        binds.push_back(posed && binds.size() < posed->size() ? (*posed)[binds.size()] : b.bind);
+        volumes.emplace_back();
+        collision::BodyVolume& v = volumes.back();
         v.boneRadius = b.boundRadius;
         // phyBoundingVolume's factory (FUN_005e9df0): BVSP 1, BVBX 2, BVCP 3, BVSF 4, BVWS 5, else 6 - only the first three ship.
         if (b.kind == tr::fourcc("BVSP")) {
@@ -522,25 +549,27 @@ bool buildCollisionBody(uint64_t id, collision::Body& out) {
         } else if (b.kind == tr::fourcc("BVWS")) {
             v.type = 5;
         }
-        bones.push_back(bone);
     }
-    if (bones.empty()) bones.push_back(Bone{});
-    if (!bones[0].volume.type && info.specShape) {
+    if (volumes.empty()) {
+        volumes.emplace_back();
+        binds.push_back(identityMatrix());
+    }
+    if (!volumes[0].type && info.specShape) {
         collision::BodyVolume v;
         if (collision::collisionShape(info.specShape, info.specExtents[0], info.specExtents[1], info.specExtents[2], false, v)) {
             v.boneRadius = v.bound;
-            bones[0].volume = v;
+            volumes[0] = v;
         }
     }
     if (info.generatedShape) {
         collision::BodyVolume v;
         if (collision::collisionShape(info.generatedShape, info.generatedExtents[0], info.generatedExtents[1], info.generatedExtents[2], true, v)) {
             v.boneRadius = v.bound;
-            bones[0].volume = v;
+            volumes[0] = v;
         }
     }
     bool shaped = false;
-    for (const Bone& b : bones) shaped = shaped || b.volume.type != 0;
+    for (const collision::BodyVolume& v : volumes) shaped = shaped || v.type != 0;
     if (!shaped) {
         std::fprintf(stderr, "[collision] Attempting to add collision body [%llu] (mesh %s) with no collision shape\n", (unsigned long long)id,
                      info.mesh.c_str());
@@ -549,22 +578,19 @@ bool buildCollisionBody(uint64_t id, collision::Body& out) {
     }
     const Mat4 world = placementMatrix(tr::Vec3{info.position[0], info.position[1], info.position[2]},
                                        tr::Quat{info.rotation[0], info.rotation[1], info.rotation[2], info.rotation[3]}, info.scale);
-    out = collision::Body{};
     out.entity = id;
     out.role = info.role;
     out.trigger = info.role == 5 || info.role == 6;
     out.boxMin = collision::V3{FLT_MAX, FLT_MAX, FLT_MAX};
     out.boxMax = collision::V3{-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (const Bone& b : bones) {
-        collision::BodyVolume v = b.volume;
-        v.node = nodeOf(multiply(world, b.bind));
-        if (v.type) {
-            const float reach = v.bound * v.node.scale;
-            const collision::V3& c = v.node.position;
-            out.boxMin = collision::V3{std::min(out.boxMin.x, c.x - reach), std::min(out.boxMin.y, c.y - reach), std::min(out.boxMin.z, c.z - reach)};
-            out.boxMax = collision::V3{std::max(out.boxMax.x, c.x + reach), std::max(out.boxMax.y, c.y + reach), std::max(out.boxMax.z, c.z + reach)};
-        }
-        out.volumes.push_back(v);
+    for (size_t k = 0; k < volumes.size(); ++k) {
+        collision::BodyVolume& v = volumes[k];
+        if (!v.type) continue;
+        v.node = nodeOf(multiply(world, binds[k]));
+        const float reach = v.bound * v.node.scale;
+        const collision::V3& c = v.node.position;
+        out.boxMin = collision::V3{std::min(out.boxMin.x, c.x - reach), std::min(out.boxMin.y, c.y - reach), std::min(out.boxMin.z, c.z - reach)};
+        out.boxMax = collision::V3{std::max(out.boxMax.x, c.x + reach), std::max(out.boxMax.y, c.y + reach), std::max(out.boxMax.z, c.z + reach)};
     }
     return true;
 }
@@ -574,7 +600,7 @@ void collisionAdd(uint64_t id) {
     BodyCollision info;
     if (!entityBodyCollision(id, info)) return;
     if (info.role < 2 || info.role > 6) return;
-    static const bool off = std::getenv("OPENRASA_NOCOLLISIONBODIES") != nullptr;   // test runs: the manager left empty
+    static const bool off = devEnv("OPENRASA_NOCOLLISIONBODIES") != nullptr;   // test runs: the manager left empty
     if (off) return;
     State& s = state();
     if (wantedBodies.count(id) || s.collision.hasBody(id)) return;
@@ -602,7 +628,7 @@ void buildWantedBodies() {
     for (uint64_t id : wanted) {
         collision::Body b;
         if (!buildCollisionBody(id, b)) continue;
-        static const bool log = std::getenv("OPENRASA_COLLISIONLOG") != nullptr;
+        static const bool log = devEnv("OPENRASA_COLLISIONLOG") != nullptr;
         if (log) {
             std::fprintf(stderr, "[collision] body %llu role %d box (%.2f %.2f %.2f) - (%.2f %.2f %.2f):", (unsigned long long)id, b.role,
                          b.boxMin.x, b.boxMin.y, b.boxMin.z, b.boxMax.x, b.boxMax.y, b.boxMax.z);
@@ -622,13 +648,16 @@ void buildWantedBodies() {
 void refreshCollisionBodies() {
     State& s = state();
     if (!s.view) return;
+    // Built into a kept scratch body and swapped with the held one (no allocation once the storage has grown); a body that fails stays
+    // as it was held, as before.
+    static collision::Body scratch;
     for (auto it = dynamicBodies.begin(); it != dynamicBodies.end();) {
-        collision::Body b;
-        if (!s.collision.hasBody(*it) || !buildCollisionBody(*it, b)) {
+        collision::Body* held = s.collision.findBody(*it);
+        if (!held || !buildCollisionBody(*it, scratch)) {
             it = dynamicBodies.erase(it);
             continue;
         }
-        s.collision.addBody(std::move(b));
+        std::swap(*held, scratch);
         ++it;
     }
 }
@@ -704,6 +733,7 @@ void placeRecord(long index, uint64_t id, const StaticBodyRecord& r, int32_t wor
 
 // The scene's placement of a body: built from its record when created and in the world, emptied otherwise.
 void applyStaticBody(uint64_t id) {
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     State& s = state();
     auto it = streaming.bodies.find(id);
     if (!s.view) return;
@@ -721,6 +751,7 @@ void applyStaticBody(uint64_t id) {
 
 // A map entity's placement built from a record (a static body's, or mapBodyRecord's for a body that is not static).
 void placeRecord(long index, uint64_t id, const StaticBodyRecord& r, int32_t worldFlags) {
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     State& s = state();
     tr::MapEntity e = s.map && size_t(index) < s.map->map.entities.size() ? s.map->map.entities[size_t(index)] : tr::MapEntity{};
     e.entityId = id;
@@ -749,6 +780,7 @@ long viewEntityIndex(uint64_t id) {
     return s.view ? s.view->entityIndexOf(id) : -1;
 }
 void unplaceMapBody(uint64_t id) {
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     State& s = state();
     if (s.view)
         if (const long index = s.view->entityIndexOf(id); index >= 0) s.view->setStaticEntity(size_t(index), nullptr);
@@ -911,6 +943,8 @@ void drainStatic(int creates, int destroys, int64_t age, int cap) {
 }
 
 // PostLoad: bodies whose model has finished loading become loaded (FUN_00522b90(1)); a failed load stays unloaded.
+// Every frame (streamStaticFrame). It changes no part of the view the recording reads (the streaming's records, the collision wants), so
+// it does not wait for the recording.
 void settleStatic() {
     State& s = state();
     if (!s.view) return;
@@ -935,6 +969,7 @@ float defaultStreamRadius() { return 199.0f + 100.0f * worldGraphics().viewDista
 // gameclient.PreloadArea(position, radius, async) (0x004d6de0): wonkavator.py MapLoadComplete (start, -1.0, False), actor.py after a
 // teleport (125.0, True). A radius <= 0 is the streaming's own. (async: the loader's wait mode afterwards - not modelled.)
 PyObject* preloadArea(PyObject*, PyObject* args) {
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     PyObject* position = nullptr;
     float radius = -1.0f;
     PyObject* async = nullptr;
@@ -1413,6 +1448,28 @@ PyObject* getRegionManager(PyObject*, PyObject*) {
 }  // namespace
 
 bool terrainBuilding() { return terrainDue > 0; }
+// FUN_00522350 (the static grid, factory + 0x28; key row << 13 + column from FUN_00522e50): whether the cell holding a point is loaded -
+// true with no records (+ 0 clear; taken as "no static bodies filed"), false outside the last streaming range (+ 0x258 .. + 0x264), true for
+// a cell no record is filed in, else FUN_00521610: every record filed in the cell loaded (count + 0x44 = the cell's ids). The controllers'
+// update (FUN_0051cf40) keeps a body out of action while its cell is not loaded.
+bool staticCellLoaded(float x, float z) {
+    if (streaming.bodies.empty()) return true;
+    const int64_t col = cellCoord(x), row = cellCoord(z);
+    if (col < streaming.minCol || row < streaming.minRow || col > streaming.maxCol || row > streaming.maxRow) return false;
+    const auto cell = streaming.cells.find(cellKey(row, col));
+    if (cell == streaming.cells.end()) return true;
+    for (uint64_t id : cell->second) {
+        const auto b = streaming.bodies.find(id);
+        if (b == streaming.bodies.end() || b->second.loaded) continue;
+        // A record whose model failed to load stays unloaded; what retail's PostLoad does on a failed load is NOT traced. Counted as
+        // loaded here so the body cannot be held out of action for good.
+        const State& s = state();
+        const long index = s.view ? s.view->entityIndexOf(id) : -1;
+        if (b->second.creating && index >= 0 && s.view->entityModelSettled(size_t(index))) continue;
+        return false;
+    }
+    return true;
+}
 void buildTerrainAround(float, float, float) { buildTerrainNow = true; }
 bool assetsAsync() { return asyncLoads; }
 void setAssetsAsync(bool on) { asyncLoads = on; }
@@ -1782,7 +1839,8 @@ static void updateCollision(::SceneView& v) {
     refreshCollisionBodies();
     // OPENRASA_COLLISIONPROBE="x,y,z;..." (test runs): once the collision manager holds a body near each point, the player capsule's
     // free test (FUN_00922d80, r 0.33 h 1.58) and the manager's sphere drop there, printed once.
-    if (const char* probe = std::getenv("OPENRASA_COLLISIONPROBE")) {
+    static const char* const probeSwitch = devEnv("OPENRASA_COLLISIONPROBE");
+    if (const char* probe = probeSwitch) {
         static std::set<std::string> done;
         std::string list = probe;
         size_t start = 0;
@@ -1810,7 +1868,7 @@ static void updateCollision(::SceneView& v) {
         if (body.dynamic) {
             BodyCollision info;
             if (!entityBodyCollision(body.entity, info) || !info.inWorld || (info.flags & 0x100)) continue;
-            static const bool log = std::getenv("OPENRASA_COLLISIONLOG") != nullptr;
+            static const bool log = devEnv("OPENRASA_COLLISIONLOG") != nullptr;
             if (log)
                 std::fprintf(stderr, "[collision] dynamic body %llu (%s) at %.2f %.2f %.2f: %zu walkable surface(s)\n",
                              (unsigned long long)body.entity, info.mesh.c_str(), info.position[0], info.position[1], info.position[2],
@@ -1844,25 +1902,6 @@ static void updateCollision(::SceneView& v) {
                 mesh = engine::collision::buildMesh(vertices, volume.indices);
             }
             surface.mesh = mesh;
-            // OPENRASA_SURFDUMP=<entity id>,<x>,<y>,<z>,<r>: world-space triangles of that entity's surfaces within r of the point.
-            if (const char* spec = std::getenv("OPENRASA_SURFDUMP")) {
-                unsigned long long id = 0; float px = 0, py = 0, pz = 0, pr = 0;
-                if (std::sscanf(spec, "%llu,%f,%f,%f,%f", &id, &px, &py, &pz, &pr) == 5 && id == body.entity) {
-                    std::fprintf(stderr, "[surfdump] entity %llu scale %.4f matrix row3 (%.3f %.3f %.3f) %zu vertices %zu indices\n", id,
-                                 surface.scale, d[12], d[13], d[14], volume.vertices.size(), volume.indices.size());
-                    for (size_t i = 0; i + 2 < volume.indices.size(); i += 3) {
-                        tr::Vec3 w[3];
-                        bool near = false;
-                        for (int k = 0; k < 3; ++k) {
-                            w[k] = transformPoint(m, volume.vertices[volume.indices[i + k]]);
-                            if (std::fabs(w[k].x - px) < pr && std::fabs(w[k].y - py) < pr && std::fabs(w[k].z - pz) < pr) near = true;
-                        }
-                        if (near)
-                            std::fprintf(stderr, "[surfdump] tri %.3f %.3f %.3f | %.3f %.3f %.3f | %.3f %.3f %.3f\n", w[0].x, w[0].y, w[0].z,
-                                         w[1].x, w[1].y, w[1].z, w[2].x, w[2].y, w[2].z);
-                    }
-                }
-            }
             s.collision.addSurface(std::move(surface));
         }
     }
@@ -1871,11 +1910,18 @@ static void updateCollision(::SceneView& v) {
 // OPENRASA_FRAMETIME=1: the world render's sections (ms, summed until worldProfileReport).
 namespace {
 double profileSums[16] = {};
-double recordSums[5] = {}, recordCountSums[5] = {}, sectionDrawSums[9] = {};   // Renderer::recordMs / recordCounts, summed
+double recordSums[5] = {}, recordLast[5] = {}, recordCountSums[5] = {}, sectionDrawSums[9] = {};   // Renderer::recordMs / recordCounts, summed
 int profileFrames = 0;
 uint64_t profileMark = 0;
 double profileLast[16] = {};   // the last frame's own section times (slow-frame reports)
+// The world's section timings, only while the frame-time report runs (OPENRASA_FRAMETIME / OPENRASA_DIAG; none in a build without the
+// developer tools).
+bool profiling() {
+    static const bool on = devEnv("OPENRASA_FRAMETIME") != nullptr || devEnv("OPENRASA_DIAG") != nullptr;
+    return on;
+}
 void profileStep(int i) {
+    if (!profiling()) return;
     const uint64_t t = SDL_GetTicksNS();
     if (profileMark != 0 && i >= 0) {
         const double ms = double(t - profileMark) / 1e6;
@@ -1893,6 +1939,12 @@ std::string worldLastFrameReport() {
     for (int i = 0; i < 14; ++i) {
         if (profileLast[i] < 1.0) continue;
         std::snprintf(buf, sizeof buf, "%s %.1f ", names[i], profileLast[i]);
+        out += buf;
+    }
+    static const char* phases[] = {"sun", "placed", "opaque", "blend", "submit"};   // the last recording's phases (renderer thread)
+    for (int k = 0; k < 5; ++k) {
+        if (recordLast[k] < 1.0) continue;
+        std::snprintf(buf, sizeof buf, "rec.%s %.1f ", phases[k], recordLast[k]);
         out += buf;
     }
     return out;
@@ -1922,6 +1974,13 @@ std::string worldProfileReport() {
                   sectionDrawSums[0] / profileFrames, sectionDrawSums[1] / profileFrames, sectionDrawSums[2] / profileFrames, sectionDrawSums[3] / profileFrames,
                   sectionDrawSums[4] / profileFrames, sectionDrawSums[5] / profileFrames, sectionDrawSums[6] / profileFrames, sectionDrawSums[7] / profileFrames, sectionDrawSums[8] / profileFrames);
     out += buf;
+    {
+        const ::SceneView::PoseStats p = ::SceneView::takePoseStats();
+        std::snprintf(buf, sizeof buf, " | per frame: poses %.2f reused %.2f track samples %.0f bones %.0f; sequences posed %.2f reused %.2f bones %.0f",
+                      double(p.posed) / profileFrames, double(p.reused) / profileFrames, double(p.samples) / profileFrames, double(p.bones) / profileFrames,
+                      double(p.sequencePosed) / profileFrames, double(p.sequenceReused) / profileFrames, double(p.sequenceBones) / profileFrames);
+        out += buf;
+    }
     for (double& d : sectionDrawSums) d = 0;
     for (double& d : profileSums) d = 0;
     for (double& d : recordSums) d = 0;
@@ -1930,8 +1989,11 @@ std::string worldProfileReport() {
     return out;
 }
 
-SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, int width, int height, float dt) {
-    finishRender();   // the last frame's recording, if a caller skipped finishRender
+gpu::Texture* render(gpu::CommandBuffer* commands, gpu::Device* device, int width, int height, float dt) {
+    // One frame behind (the d3d9 build, main.cpp): the last frame keeps recording while this one is prepared - what changes the
+    // world's view waits for it itself (finishRender), and what is let go meanwhile is held back (kick). Otherwise the last frame's
+    // recording is done first, if a caller skipped finishRender.
+    if (!oneFrameBehind()) finishRender();
     State& s = state();
     profileMark = SDL_GetTicksNS();
     if (s.mapName.empty() || width <= 0 || height <= 0) return nullptr;
@@ -1950,15 +2012,6 @@ SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, in
     updateCollision(v);
     profileStep(0);
     // The player: the controller moves its body through the collision world and places the camera.
-    {
-        const bool held = v.scriptBodyHeld(player::currentManifestation());
-        static bool wasHeld = false;
-        if (held != wasHeld && std::getenv("OPENRASA_HOLDLOG"))
-            std::printf("[hold] player %llu input %s t %llu\n", (unsigned long long)player::currentManifestation(), held ? "held" : "free",
-                        (unsigned long long)SDL_GetTicks());
-        wasHeld = held;
-        player::setBodyHeld(held);
-    }
     player::update(dt, &s.collision);
     player::updateRemote(dt, &s.collision);
     advanceEntityBodyArrivalHold();
@@ -1973,21 +2026,30 @@ SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, in
     updateMapBodies();   // map entities' bodies drawn as their placements
     for (uint64_t id : sceneLists.script) {
         scene::PreviewBody body;
-        if (entityBodySnapshot(id, body)) bodies.push_back(scene::scriptBodyOf(body));
+        if (entityBodySnapshot(id, body)) bodies.push_back(scene::scriptBodyOf(std::move(body)));
     }
     // Static bodies the scripts gave packages or animations (map usables in a state the server sent: fire pits, tesla coils, ...): the
     // engine plays them on the static body's SceneBody like any other; here they are drawn as script bodies in place of their placement.
-    static const bool staticScriptOff = std::getenv("OPENRASA_NOSTATICSCRIPT") != nullptr;   // diagnostic: the old path
-    for (const auto& [id, b] : streaming.bodies) {
-        if (staticScriptOff || !b.applied || !entityBodyHasScriptVisuals(id)) continue;
+    // The candidates: bodies that ever had script visuals, kept from the bodies changed since the last frame (rechecked below, so one
+    // that lost them or went is dropped) - walking every static body here cost ~0.5 ms a frame. A std::set walks in id order, as
+    // streaming.bodies (a std::map) did, so the script bodies come in the same order.
+    static std::set<uint64_t> visualCandidates;
+    static std::vector<uint64_t> changedIds;
+    takeChangedEntityBodies(changedIds);
+    for (uint64_t id : changedIds)
+        if (entityBodyHasScriptVisuals(id)) visualCandidates.insert(id);
+    for (auto c = visualCandidates.begin(); c != visualCandidates.end();) {
+        const uint64_t id = *c;
+        if (!entityBodyHasScriptVisuals(id)) {
+            c = visualCandidates.erase(c);
+            continue;
+        }
+        ++c;
+        const auto found = streaming.bodies.find(id);
+        if (found == streaming.bodies.end() || !found->second.applied) continue;
         scene::PreviewBody body;
         if (!entityBodySnapshot(id, body)) continue;
-        static const bool log = std::getenv("OPENRASA_STATICSCRIPTLOG") != nullptr;
-        static std::unordered_set<uint64_t> logged;
-        if (log && logged.insert(id).second)
-            std::fprintf(stderr, "[static script body] %llu %s packages %zu layers %zu\n", static_cast<unsigned long long>(id),
-                         body.mesh.c_str(), body.packages.size(), body.layers.size());
-        bodies.push_back(scene::scriptBodyOf(body));
+        bodies.push_back(scene::scriptBodyOf(std::move(body)));
     }
     profileStep(2);
     v.setScriptBodies(bodies);
@@ -2034,11 +2096,22 @@ SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, in
         const float distance = 5.0f;
         camera.position = tr::Vec3{s.startX - forward.x * distance, s.startY + 1.9f - forward.y * distance, s.startZ - forward.z * distance};
     }
-    camera.fovY = fovY;
+    // player::camera gives the angle across the screen's LONGER side (gfxView::BuildProjectionMatrix FUN_005e7360: 1 / tan(fov / 2)
+    // scales the longer side, the other by long / short): the vertical angle at this aspect. At 1920 x 1080 the 60 degrees are 36
+    // vertical; at 1024 x 768 46.8 - fixed at 36, OpenRasa's 4:3 view was zoomed in by 4/3 (user's screenshots 124 / 125, 2026-11-24).
+    {
+        const float aspect = width > 0 && height > 0 ? float(width) / float(height) : 16.0f / 9.0f;
+        camera.fovY = aspect > 1.0f ? 2.0f * std::atan(std::tan(fovY * 0.5f) / aspect) : fovY;
+    }
     // The static grid streams around the camera every frame (PreRender FUN_004d2000), whether or not the world is shown; suspended
     // between BeginMapLoad and EndMapLoad (GameClient + 0x328).
     streamStaticFrame(camera.position);
-    if (!ui::worldDisplayedNow()) {
+    // Not drawn either between BeginMapLoad and EndMapLoad: BeginMapLoad (0x004d9e30) suspends the main scene's drawing (+ 0xc) and
+    // EndMapLoad (0x004d9e50) resumes it. wonkavator.py calls DisplayWorld(True) when the controller arrives but EndMapLoad only 1.8 s
+    // later (OnExitState, with the loading screen's hiding), so an actor's AddToWorld fade - advanced only for bodies the drawn scene
+    // walks (FUN_00817e70) - starts as the screen goes: the player fades in after the loading screen, as in retail (user report,
+    // 2026-11-23: OpenRasa drew the world from DisplayWorld and the fade ran out behind the screen).
+    if (!ui::worldDisplayedNow() || state().mapLoading) {
         // The particle systems step in PreRender whether or not the scene is drawn (FUN_004d2000 -> FUN_007d8d90): none counts as on
         // screen, so they advance in 5 s steps.
         v.noteFrameNotDrawn();
@@ -2050,6 +2123,7 @@ SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, in
     const WorldGraphics g = worldGraphics();
     v.showClutter = g.flora;
     v.clutterDensity = g.floraFactor;
+    v.usePvs = g.pvs;
     v.shadowDistance = g.shadowDistance;
     v.viewDistanceOption = g.viewDistance;
     v.rqsViewDistanceScalar = g.rqs.viewDistanceScalar;
@@ -2078,11 +2152,12 @@ SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, in
     v.fakeShadows = g.fakeShadows;
     v.disableLods = g.disableLods;
     v.specularLighting = g.specular;
-    v.debugView = g.debugView;
+    v.displayDebug = g.displayDebug;
+    v.debugRenderMode = g.debugRenderMode;
+    v.debugDisplayMode = g.debugDisplayMode;
     // OPENRASA_HIDEGROUP=<group> (diagnostic): skip model pieces of that GPCE group; "!<group>" draws only it.
-    static const char* hideGroup = std::getenv("OPENRASA_HIDEGROUP");
+    static const char* hideGroup = devEnv("OPENRASA_HIDEGROUP");
     if (hideGroup) v.hiddenGroup = hideGroup;
-    v.showLightBuffer = g.showLight;
     v.showTerrain = !g.hideTerrain;
     v.terrainNormalGlowSpec = g.terrainNormalGlowSpec;
     v.showEntities = !g.hideNonActors;
@@ -2098,18 +2173,40 @@ SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, in
     s.sceneWidth = std::max(1, int(float(width) * g.superSampling));
     s.sceneHeight = std::max(1, int(float(height) * g.superSampling));
     s.softwareAntiAlias = g.softwareAntiAlias;
+    s.fxaa = g.fxaa;
     s.renderer->setMultisample(g.multiSample);
     s.renderer->resize(uint32_t(s.sceneWidth), uint32_t(s.sceneHeight));
-    s.renderer->setDeferred(g.deferredLighting);
+    // VisualQuality::Apply: a view in render mode 2 / 3 (overdraw, complexity) is not deferred (FUN_007bfd10).
+    s.renderer->setDeferred(g.deferredLighting && g.debugRenderMode == 0);
     s.renderer->setRefractions(g.refractions);
     s.renderer->setWaterReflections(g.waterReflections);
+    s.renderer->setRayShadows(g.rayShadows);
+    s.renderer->setRayView(g.rayView);
+    s.renderer->setRayReflections(g.rayReflections);
+    s.renderer->setRayGlossy(g.rayGlossy);
+    s.renderer->setRaySky(g.raySky);
+    s.renderer->setRayGlow(g.rayGlow);
+    s.renderer->setRayBounce(g.rayBounce);
+    s.renderer->setRayQuality(g.rayQuality);
+    s.renderer->setRayGlowPower(g.rayGlowPower);
+    s.renderer->setAnisotropy(g.anisotropy);
+    s.renderer->setBloom(g.bloom);
+    s.renderer->setBloomView(g.bloomView);
+    s.renderer->setRayLightView(g.rayLightView);
+    s.renderer->setSoftParticles(g.softParticles);
+    if (s.view) s.view->mapLightsOn = g.rayPlacedLights;   // the map's free-standing lights (/rt_placed)
+    if (s.view) s.view->darkRoom = g.darkRoom;               // /dl_darkroom
     {
         const tr::Vec3 f = camera.forward(), r = camera.right();
         const tr::Vec3 u{f.y * r.z - f.z * r.y, f.z * r.x - f.x * r.z, f.x * r.y - f.y * r.x};   // up = face x right (Miles: right = up x face)
         audio::setListener({camera.position.x, camera.position.y, camera.position.z}, {f.x, f.y, f.z}, {u.x, u.y, u.z});   // the camera hears (FUN_007a28b0)
     }
-    camera.nearZ = 0.1f;
-    camera.farZ = 4000.0f;
+    // The main view's planes (WorldSceneManager::Submit FUN_007fd9e0): near 0.2 (0x00bc5438), far = the terrain / fog limited distance
+    // (SceneView::gameFarPlane). VERIFIED 2026-11-24 in tabula_rasa.25.trace (Alia Das): the frame's projection rows give near 0.2 / far
+    // 350.3, and its G-buffer depth (/dl_showdepth) = z / w of those planes. OpenRasa had 0.1 / 4000, which raised every stored depth
+    // (the depth view's ground turned green 10 m closer than retail's).
+    camera.nearZ = 0.2f;
+    camera.farZ = s.view ? s.view->mainViewFar() : 4000.0f;
     s.viewProjection = multiply(camera.projectionMatrix(float(width) / float(height)), camera.viewMatrix());
     s.cameraForward = camera.forward();
     s.cameraPosition = camera.position;
@@ -2140,17 +2237,17 @@ SDL_GPUTexture* render(SDL_GPUCommandBuffer* commands, SDL_GPUDevice* device, in
     sectionDrawSums[7] += double(v.drawnEntityCount());
     sectionDrawSums[8] += double(s.renderer->lastShadowDraws);
     profileMark = SDL_GetTicksNS();
-    static const bool syncRecord = std::getenv("OPENRASA_SYNCRECORD") != nullptr;
-    if (syncRecord) {
-        s.renderer->record(commands);
-        s.recordPending = false;
-        for (int k = 0; k < 5; ++k) { recordSums[k] += s.renderer->recordMs[k]; recordCountSums[k] += double(s.renderer->recordCounts[k]); }
+    if (oneFrameBehind()) {
+        s.framePending = true;   // recorded by kick(), once the last frame is shown
     } else {
         s.renderer->recordAsync();
         s.recordPending = true;
     }
     profileStep(13);
     ++profileFrames;
+    // One frame behind, the target shows the last kick()'s frame (once finishRender has waited for it) - none when it was not recorded
+    // into this target (the first frame, or the target was made again for a new size).
+    if (oneFrameBehind()) return s.recordedTarget == s.renderer->colourTarget() ? s.recordedTarget : nullptr;
     return s.renderer->colourTarget();
 }
 
@@ -2160,14 +2257,45 @@ void sceneSize(int& width, int& height) {
     height = s.sceneHeight;
 }
 bool antiAliasScene() { return state().softwareAntiAlias; }
+bool fxaaScene() { return state().fxaa; }
 std::vector<render::ScreenFilterPass::Filter> screenFilters() { return state().screenFilters; }
+
+bool oneFrameBehind() {
+#if OPENRASA_RENDERER_D3D9
+    static const bool on = devEnv("OPENRASA_SYNCRECORD") == nullptr;   // =1: the frame recorded as it is prepared, as before
+    return on;
+#else
+    return false;
+#endif
+}
+
+void kick() {
+    State& s = state();
+    if (!s.framePending || !s.renderer) return;
+    finishRender();
+    s.framePending = false;
+    // What the main thread lets go while this records - models (their pieces) and GPU objects - waits until it has finished.
+    ::SceneView::setDeferModelDeletes(true);
+#if OPENRASA_RENDERER_D3D9
+    gpu::d3d9::setDeferReleases(s.renderer->device(), true);
+#endif
+    s.recordedTarget = s.renderer->colourTarget();
+    s.renderer->recordAsync();
+    s.recordPending = true;
+}
 
 void finishRender() {
     State& s = state();
     if (!s.recordPending || !s.renderer) return;
     s.renderer->waitRecord();
     s.recordPending = false;
-    for (int k = 0; k < 5; ++k) { recordSums[k] += s.renderer->recordMs[k]; recordCountSums[k] += double(s.renderer->recordCounts[k]); }
+    if (oneFrameBehind()) {
+        ::SceneView::setDeferModelDeletes(false);   // models first: their buffers join the held-back releases, let go next
+#if OPENRASA_RENDERER_D3D9
+        gpu::d3d9::setDeferReleases(s.renderer->device(), false);
+#endif
+    }
+    for (int k = 0; k < 5; ++k) { recordLast[k] = s.renderer->recordMs[k]; recordSums[k] += s.renderer->recordMs[k]; recordCountSums[k] += double(s.renderer->recordCounts[k]); }
 }
 
 void entityScreenPos(uint64_t entity, int& x, int& y) {
@@ -2223,6 +2351,12 @@ bool viewRay(float px, float py, float origin[3], float direction[3]) {
     direction[0] = d.x; direction[1] = d.y; direction[2] = d.z;
     return true;
 }
+// Whether the GPU can ray trace (VK_KHR_ray_query and acceleration structures): false before the world's renderer exists, on the
+// Direct3D 9 build, and on drivers without them (macOS: KosmicKrisp and MoltenVK, checked 2026-12-01).
+bool rayTracingSupported() {
+    const State& s = state();
+    return s.renderer && gpu::DeviceSupportsRayQueries(s.renderer->device());
+}
 bool frameSize(int& width, int& height) {
     const State& s = state();
     width = s.frameWidth;
@@ -2275,13 +2409,8 @@ uint64_t lineOfSightBlocker(uint64_t a, uint64_t b) {
     const std::pair<uint64_t, uint64_t> key = a < b ? std::make_pair(a, b) : std::make_pair(b, a);
     auto& cache = losCache();
     const auto it = cache.find(key);
-    static const bool log = std::getenv("OPENRASA_LOSLOG") != nullptr;
-    if (it != cache.end()) {
-        if (log) std::fprintf(stderr, "[los] %llu %llu cached -> %llu\n",(unsigned long long)key.first, (unsigned long long)key.second, (unsigned long long)it->second);
-        return it->second;
-    }
+    if (it != cache.end()) return it->second;
     const uint64_t blocker = lineOfSightTest(a, b);
-    if (log) std::fprintf(stderr, "[los] %llu %llu tested -> %llu\n",(unsigned long long)key.first, (unsigned long long)key.second, (unsigned long long)blocker);
     cache[key] = blocker;
     return blocker;
 }
@@ -2328,6 +2457,11 @@ bool bonePosition(uint64_t entity, const std::string& name, float out[3]) {
     out[1] = p.y;
     out[2] = p.z;
     return true;
+}
+
+void tickleCullingShape(uint64_t entity) {
+    State& s = state();
+    if (s.view) s.view->tickleScriptBodyShape(entity);
 }
 
 bool scriptBodyRelevance(uint64_t entity, float& out) {
@@ -2450,6 +2584,7 @@ float entityDistanceToPlayer(uint64_t entity) {
 }
 
 void shutdown() {
+    finishRender();   // changes the world's view: the renderer's thread must not be recording (main.cpp runs the game step meanwhile)
     finishRender();
     joinBuild();
     State& s = state();

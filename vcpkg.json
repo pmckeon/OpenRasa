@@ -18,6 +18,8 @@
         "libvorbis",
         "mpg123"
       ]
-    }
+    },
+    "volk",
+    "vulkan-memory-allocator"
   ]
 }

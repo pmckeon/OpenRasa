@@ -4,11 +4,13 @@
 // mouse events go to the capture widget, else the widget under the mouse, and hover changes send MouseExit / MouseEnter;
 // keyboard events go to the focus widget, and unhandled ones to the input mapper (UNVERIFIED).
 #include "UiManager.h"
+#include "DevEnv.h"
 #include "UiRender.h"
 #include "Cursor.h"
 
 #include "Audio.h"
 
+#include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_scancode.h>
 #include <SDL3/SDL_timer.h>
@@ -21,6 +23,9 @@
 #include <cwctype>
 #include <map>
 #include <string>
+
+namespace engine {
+}
 
 namespace engine::ui {
 
@@ -179,7 +184,7 @@ int callHandler(PyObject* callable, Widget* w, const Event& e) {
 int pythonHandlers(Widget* w, const Event& e) {
     std::vector<PyObject*> matching;
     if (e.type == 2) {
-        auto [a, b] = w->messageHandlers.equal_range(e.message);
+        auto [a, b] = w->messageHandlers.view().equal_range(e.message);
         for (auto it = a; it != b; ++it) matching.push_back(it->second);
     } else if (e.type == 0) {
         for (const KeyHandler& h : w->keyHandlers)
@@ -188,9 +193,9 @@ int pythonHandlers(Widget* w, const Event& e) {
         for (const MouseHandler& h : w->mouseHandlers)
             if (h.buttons == e.code && h.eventType == e.code3) matching.push_back(h.callback);
     } else if (e.type == 3) {
-        if (auto it = w->animHandlers.find(e.message); it != w->animHandlers.end()) matching.push_back(it->second);
+        if (auto it = w->animHandlers.view().find(e.message); it != w->animHandlers.view().end()) matching.push_back(it->second);
     } else if (e.type == 4) {
-        if (auto it = w->imeHandlers.find(e.message); it != w->imeHandlers.end()) matching.push_back(it->second);
+        if (auto it = w->imeHandlers.view().find(e.message); it != w->imeHandlers.view().end()) matching.push_back(it->second);
     }
     // Newest registration first: the registration (FUN_008b4b40) inserts each handler at the front of the pattern's std::list and the
     // dispatch (FUN_008b4ce0) walks it from the front until one returns eHandledStop. (So intromovie.py's end-of-movie handler, newer
@@ -468,6 +473,110 @@ void imeSend(int code) {
     m.dirty = true;
 }
 
+// OpenRasa's clipboard in edit boxes, always on (retail: the exe maps Ctrl + C / X / V to edit commands 1 - 3, which FUN_008d20e0
+// ignores, and never reads the clipboard). Ctrl + A selects all, Ctrl + C copies the selection,
+// Ctrl + X cuts it, Ctrl + V pastes over it at the caret - each pasted character as a typed one would go in (no control characters,
+// line breaks and tabs as spaces, the validator, the length limit), with one AddCharSound. A password box copies and cuts nothing.
+std::string utf8Of(const std::u16string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        uint32_t c = s[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000)
+            c = 0x10000 + ((c - 0xD800) << 10) + (s[++i] - 0xDC00);
+        if (c < 0x80) {
+            out += char(c);
+        } else if (c < 0x800) {
+            out += char(0xC0 | (c >> 6));
+            out += char(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            out += char(0xE0 | (c >> 12));
+            out += char(0x80 | ((c >> 6) & 0x3F));
+            out += char(0x80 | (c & 0x3F));
+        } else {
+            out += char(0xF0 | (c >> 18));
+            out += char(0x80 | ((c >> 12) & 0x3F));
+            out += char(0x80 | ((c >> 6) & 0x3F));
+            out += char(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
+std::u16string utf16FromUtf8(const char* utf8) {
+    std::u16string out;
+    const unsigned char* s = reinterpret_cast<const unsigned char*>(utf8 ? utf8 : "");
+    while (*s) {
+        uint32_t c = *s++;
+        int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (extra) c &= 0x3F >> extra;
+        for (; extra > 0 && *s; --extra) c = c << 6 | (*s++ & 0x3F);
+        if (c >= 0x10000) {
+            c -= 0x10000;
+            out += char16_t(0xD800 + (c >> 10));
+            out += char16_t(0xDC00 + (c & 0x3FF));
+        } else {
+            out += char16_t(c);
+        }
+    }
+    return out;
+}
+std::u16string selectedText(const Widget* w) {
+    const size_t n = w->text.size();
+    const size_t lo = std::min(std::min(w->selAnchor, w->selEnd), n), hi = std::min(std::max(w->selAnchor, w->selEnd), n);
+    return w->text.substr(lo, hi - lo);
+}
+// Ctrl + A / C / X / V (DirectInput codes 0x1E / 0x2E / 0x2D / 0x2F); false for any other key.
+bool editClipboardKey(Widget* w, uint32_t code) {
+    const bool password = w->kind == Kind::PasswordBox;
+    switch (code) {
+        case 0x1E:   // select all
+            setSelection(w, 0, w->text.size());
+            w->caret = w->text.size();
+            return true;
+        case 0x2E:   // copy
+            if (!password && hasSelection(w)) SDL_SetClipboardText(utf8Of(selectedText(w)).c_str());
+            return true;
+        case 0x2D:   // cut
+            if (!password && hasSelection(w)) {
+                SDL_SetClipboardText(utf8Of(selectedText(w)).c_str());
+                deleteSelection(w);
+            }
+            return true;
+        case 0x2F: {   // paste
+            char* clip = SDL_GetClipboardText();
+            std::u16string pasted = utf16FromUtf8(clip);
+            SDL_free(clip);
+            bool any = false;
+            for (char16_t ch : pasted) {
+                if (ch == u'\r' || ch == u'\n' || ch == u'\t') ch = u' ';
+                if (ch < 0x20) continue;
+                std::u16string next = w->text;
+                if (hasSelection(w)) {
+                    const size_t lo = std::min(std::min(w->selAnchor, w->selEnd), next.size());
+                    const size_t hi = std::min(std::max(w->selAnchor, w->selEnd), next.size());
+                    next.replace(lo, hi - lo, 1, ch);
+                } else {
+                    next.insert(std::min(caretOf(w), next.size()), 1, ch);
+                }
+                if (!validatorTakes(w, ch, next)) continue;
+                deleteSelection(w);
+                if (w->lengthLimit > 0 && int(w->text.size()) >= w->lengthLimit) break;
+                const size_t c = caretOf(w);
+                w->text.insert(c, 1, ch);
+                w->caret = c + 1;
+                any = true;
+            }
+            if (any) {
+                playSound(w, w->addCharSound);
+                w->textSet = true;
+                editChanged(w);
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
 // EditBox (editbox.cpp; the keys as RasaEdit's notes trace them: FUN_008d1f20 / FUN_008d20e0). Selection is not handled here.
 int editKey(Widget* w, const Event& e) {
     if (!w->enabled) return kNotHandled;
@@ -510,6 +619,7 @@ int editKey(Widget* w, const Event& e) {
     if (!numLockOff && (e.code == 0x47 || e.code == 0x48 || e.code == 0x4B || e.code == 0x4D || e.code == 0x4F || e.code == 0x50 ||
                         e.code == 0x53))
         return w->consumeAllKeys || w->imeOpen ? kHandledStop : kNotHandled;
+    if (ctrl && !shift && (e.modifiers & 2) == 0 && editClipboardKey(w, e.code)) return kHandledStop;
     switch (e.code) {
         // Caret moves play CursorSound (FUN_008d1f20), deletions DelCharSound (FUN_008d20e0). Up / Down keep the caret.
         case 0xCB: case 0x4B: moveCaret(w, c, ctrl ? 0 : (c > 0 ? c - 1 : 0), shift); return kHandledStop;
@@ -1156,12 +1266,12 @@ int mapKey(Event& e) {
     if (e.type == 0 && e.code2 == 2) return kNotHandled;
     if (e.type != 0 && e.type != 1) return kNotHandled;
     const std::string name = e.type == 0 ? "keyboard." + keyString(e.code, e.modifiers) : mouseString(e.code, e.modifiers);
-    if (std::getenv("OPENRASA_KEYLOG")) std::printf("[key] %s phase %d (state %s)\n", name.c_str(), e.phase, currentState.c_str());
+    if (devEnv("OPENRASA_KEYLOG")) std::printf("[key] %s phase %d (state %s)\n", name.c_str(), e.phase, currentState.c_str());
     for (const KeyMapping& m : mappings) {
         if (m.state != currentState) continue;
         const std::string key = m.keyMapping ? (e.type == 0 ? "keyboard." + m.key : std::string()) : m.key;
         if (key != name) continue;
-        if (std::getenv("OPENRASA_KEYLOG")) std::printf("[key]   -> %s\n", m.command.c_str());
+        if (devEnv("OPENRASA_KEYLOG")) std::printf("[key]   -> %s\n", m.command.c_str());
         PyObject* dict = eventDict(e);
         PyObject* r = PyObject_CallMethod(router, const_cast<char*>(m.command.c_str()), const_cast<char*>("(O)"), dict);
         Py_DECREF(dict);
@@ -1323,7 +1433,10 @@ int scanCodeForSdl(int s) {
         case SDL_SCANCODE_NONUSBACKSLASH: return 0x56;
         case SDL_SCANCODE_F11: return 0x57;
         case SDL_SCANCODE_F12: return 0x58;
-        case SDL_SCANCODE_KP_ENTER: return 0x9C;
+        // The keypad's Enter is Enter: retail's Win32 keyboard handler (FUN_00902f00) keeps the WM_KEYDOWN virtual key, and Windows
+        // sends VK_RETURN for both (the extended-key bit only parts left / right Shift, Ctrl and Alt there). As DirectInput's 0x9C
+        // "numenter" the chat box ignored it (user report, 2026-11-24).
+        case SDL_SCANCODE_KP_ENTER: return 0x1C;
         case SDL_SCANCODE_RCTRL: return 0x9D;
         case SDL_SCANCODE_KP_DIVIDE: return 0xB5;
         case SDL_SCANCODE_PRINTSCREEN: return 0xB7;

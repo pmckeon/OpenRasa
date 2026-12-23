@@ -1,6 +1,7 @@
 // Collision.cpp - see Collision.h. Each function follows the exe function it names, in the exe's order of operations where that is
 // visible; the scratchpad notes of 2026-10-26 (collision_notes.md) hold the traces.
 #include "Collision.h"
+#include "DevEnv.h"
 
 #include "trformats.h"
 
@@ -453,8 +454,18 @@ void World::addSurface(Surface surface) {
     pending_.push_back(int(surfaces_.size()) - 1);
 }
 
+int World::firstSurfaceRay(uint64_t entity, const V3& start, const V3& dir, float length, float& fraction) const {
+    for (const Surface& s : surfaces_) {
+        if (!s.mesh || s.entity != entity) continue;
+        float t = 1.0f;
+        if (!rayTest(s, start, dir, length, &t, nullptr)) return 0;
+        fraction = t;
+        return 1;
+    }
+    return -1;
+}
+
 void World::removeEntity(uint64_t entity) {
-    if (std::getenv("OPENRASA_SURFDUMP")) std::fprintf(stderr, "[surfdump] remove entity %llu\n", (unsigned long long)entity);
     for (size_t i = 0; i < surfaces_.size(); ++i) {
         if (!surfaces_[i].mesh || surfaces_[i].entity != entity) continue;
         surfaces_[i].mesh.reset();
@@ -466,7 +477,6 @@ void World::removeEntity(uint64_t entity) {
 }
 
 void World::clear() {
-    if (std::getenv("OPENRASA_SURFDUMP")) std::fprintf(stderr, "[surfdump] collision world cleared (%zu surfaces)\n", surfaces_.size());
     surfaces_.clear();
     placed_.clear();
     pending_.clear();
@@ -1510,6 +1520,11 @@ void World::addBody(Body body) {
 }
 void World::removeBody(uint64_t entity) {
     bodies_.erase(std::remove_if(bodies_.begin(), bodies_.end(), [&](const Body& b) { return b.entity == entity; }), bodies_.end());
+}
+Body* World::findBody(uint64_t entity) {
+    for (Body& b : bodies_)
+        if (b.entity == entity) return &b;
+    return nullptr;
 }
 bool World::hasBody(uint64_t entity) const {
     return std::any_of(bodies_.begin(), bodies_.end(), [&](const Body& b) { return b.entity == entity; });

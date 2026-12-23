@@ -47,6 +47,10 @@ struct PreviewBody {
         uint64_t speedSerial = 0;            // a new one each time ScaleAnimation changes the speed
         float skipTo = 0;                    // SkipAnimationTo: the time it jumps to (seconds)
         uint64_t skipSerial = 0;             // a new one each time it does
+        // Started with a negative time (objectanimationmgr.py MOVE_TO_LAST_FRAME_OF_ANIMATION passes -1): retail's BlendAnimationIn
+        // (0x007e8320) sets anmAnim + 0xe9 and SetAnimTime (0x005f5860) then takes the animation's length - the last frame, held
+        // (looping: from the start again); the 2007 build clamped to 0. The time counts from the length; `start` is 0 then.
+        bool atEnd = false;
     };
     std::vector<Layer> layers;
     struct Accessory {
@@ -86,9 +90,9 @@ struct PreviewBody {
     bool inWorld = false;                    // AddToWorld .. RemoveFromWorld
     uint64_t fadeSerial = 0;                 // a new value each time an actor is added to the world: it fades in (0 none)
     bool fadeOut = false;                    // ... or FadeOut was called: it fades out from where it is
-    uint64_t holdSerial = 0;                 // OpenRasa's arrival hold after a map load (EntityBody.h): hidden until an AOPC package starts
     bool castsShadow = true;                 // SetCastsShadow (the SceneBody constructor's default: casts)
     bool planarShadow = false;               // SetCastsPlanarShadow(1) at AddToWorld: a fake shadow (blob) under it
+    bool actor = false;             // body.SetIsActor (EntityBodyBase flag 0x800 -> render flag 0x80): static lights' maps leave it out
     float groundY = 0.0f;                    // its ground callback (0x00503f00): the controller's + 0x360 (FLT_MAX none, 0 no controller)
     bool swimming = false;                   // ... and its flag: the character state machine in state 3 (no blob)
     int32_t cullingLayer = 0;                // SetCullingLayerType (render data + 0x58; 0 = no distance limit)

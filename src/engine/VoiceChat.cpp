@@ -1,5 +1,6 @@
 // VoiceChat.cpp - see VoiceChat.h. Each part names the exe function it follows.
 #include "VoiceChat.h"
+#include "DevEnv.h"
 
 #include "../net/Socket.h"
 
@@ -19,7 +20,7 @@ namespace {
 
 ScriptCaller scriptCaller = nullptr;
 bool logging() {
-    static const bool on = std::getenv("OPENRASA_VOICELOG") != nullptr;
+    static const bool on = devEnv("OPENRASA_VOICELOG") != nullptr;
     return on;
 }
 void call(const char* method, PyObject* args, int delayMs) {

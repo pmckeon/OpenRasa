@@ -17,16 +17,18 @@ SHADERS = [   # (array name prefix, source, entry point, profile)
     ('gammaFragment', 'gamma.hlsl', 'psMain', 'ps_6_0'),
     ('antialiasVertex', 'antialias.hlsl', 'vsMain', 'vs_6_0'),
     ('antialiasFragment', 'antialias.hlsl', 'psMain', 'ps_6_0'),
+    ('fxaaFragment', 'fxaa.hlsl', 'psMain', 'ps_6_0'),
     ('screenFilterVertex', 'screenfilter.hlsl', 'vsMain', 'vs_6_0'),
     ('screenFilterFragment', 'screenfilter.hlsl', 'psMain', 'ps_6_0'),
 ]
+# The scene and ray-tracing shaders are trrender's (../external/trrender/shaders/build_shaders.py).
 
-def compile(dxc, source, entry, profile, spirv):
+def compile(dxc, source, entry, profile, spirv, target='vulkan1.0'):
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, 'out.bin')
         cmd = [dxc, '-T', profile, '-E', entry, '-O3', '-Fo', out, os.path.join(HERE, source)]
         if spirv:
-            cmd[1:1] = ['-spirv', '-fspv-target-env=vulkan1.0']
+            cmd[1:1] = ['-spirv', '-fspv-target-env=' + target]
         subprocess.run(cmd, check=True)
         return open(out, 'rb').read()
 
