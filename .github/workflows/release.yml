@@ -138,9 +138,11 @@ jobs:
             out/build/release*/package/*.tar.gz
           if-no-files-found: error
 
+  # Released with whatever built: one platform failing (e.g. no macOS runner picked the job up) does not hold back the others. Re-running
+  # the failed job later adds its package to the same release (gh release upload --clobber below).
   release:
     name: GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -152,6 +154,18 @@ jobs:
           path: packages
           merge-multiple: true
 
+      - name: Packages built
+        run: |
+          # Each artifact keeps its build folder (release/package/..., release-xp/package/...): the packages are gathered into one flat
+          # folder for the upload.
+          mkdir -p packages files
+          find packages -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec mv -t files {} +
+          ls -l files
+          if [ -z "$(ls -A files)" ]; then echo "::error::No package was built"; exit 1; fi
+          for p in windows-x64.zip windows-xp-x86.zip linux-x86_64.tar.gz macos-arm64.tar.gz; do
+            ls files/*-"$p" >/dev/null 2>&1 || echo "::warning::No $p package: its build failed - re-run that job to add it"
+          done
+
       - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -159,7 +173,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" packages/* --clobber
+            gh release upload "$TAG" files/* --clobber
           else
-            gh release create "$TAG" packages/* --verify-tag --title "OpenRasa ${TAG#v}" --generate-notes
+            gh release create "$TAG" files/* --verify-tag --title "OpenRasa ${TAG#v}" --generate-notes
           fi

@@ -22,7 +22,7 @@ if (VCPKG_TARGET_TRIPLET STREQUAL "x86-windows-xp")
     set(OPENRASA_XP ON)
 endif()
 
-# The renderer backend: vulkan (the default; Windows 7+, Linux) or d3d9 (32-bit Windows, the XP build: Direct3D 9 running the game's
+# The renderer backend: vulkan (the default; Windows 8+ - the MSVC STL imports CreateFile2 / CopyFile2 -, Linux, macOS) or d3d9 (32-bit Windows, the XP build: Direct3D 9 running the game's
 # own effects - no feature newer than the original client's). Only one is compiled in; the engine sees trrender's Renderer.h and Gpu.h
 # either way.
 set(OPENRASA_RENDERER "vulkan" CACHE STRING "Renderer backend: vulkan or d3d9")
