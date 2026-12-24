@@ -2,6 +2,7 @@
 #include "trformats.h"
 #include "geofile.h"
 
+#include "asciichar.h"
 #include <zlib.h>
 
 #include <algorithm>
@@ -1952,7 +1953,7 @@ void readUserData(ByteReader& r, GeoPiece& piece) {
         parameter.key = r.cstr();
         parameter.value = r.cstr();
         std::string key = parameter.key;
-        for (char& ch : key) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        for (char& ch : key) ch = char(tr::asciiToLower(static_cast<unsigned char>(ch)));
         if (key == "lod") piece.lod = uint32_t(std::strtoul(parameter.value.c_str(), nullptr, 10));
         piece.userData.push_back(std::move(parameter));
     }
@@ -2235,7 +2236,7 @@ ConnectionPointName parseConnectionPointName(const GeoContactPoint& cp) {
     if (nameId) {
         const std::string& v = nameId->value;
         if (v.size() < 3) return out;
-        const char t = char(std::tolower(static_cast<unsigned char>(v[0]))), u = char(std::tolower(static_cast<unsigned char>(v[1])));
+        const char t = char(tr::asciiToLower(static_cast<unsigned char>(v[0]))), u = char(tr::asciiToLower(static_cast<unsigned char>(v[1])));
         out.type = t == 'h' ? 1 : t == 'p' ? 2 : t == 's' ? 3 : t == 'd' ? 4 : 0;
         out.usage = u == 's' ? 1 : u == 'p' ? 2 : 0;
         if (out.type == 0 || out.usage == 0) return out;

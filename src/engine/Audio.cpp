@@ -5,6 +5,7 @@
 #include "Assets.h"
 #include "EntityBody.h"
 
+#include "asciichar.h"
 #include <SDL3/SDL.h>
 #include <SDL3_mixer/SDL_mixer.h>
 
@@ -83,7 +84,7 @@ std::map<std::string, std::unique_ptr<Clip>> clips;   // by lower-case file name
 
 MIX_Audio* clip(const std::string& file) {
     std::string key = file;
-    std::transform(key.begin(), key.end(), key.begin(), [](char c) { return char(std::tolower(static_cast<unsigned char>(c))); });
+    std::transform(key.begin(), key.end(), key.begin(), [](char c) { return char(tr::asciiToLower(static_cast<unsigned char>(c))); });
     auto it = clips.find(key);
     if (it != clips.end()) return it->second->audio;
     auto c = std::make_unique<Clip>();

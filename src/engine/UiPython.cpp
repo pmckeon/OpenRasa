@@ -25,6 +25,7 @@
 #include "assetlibrary.h"
 #include "dds.h"
 
+#include "asciichar.h"
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -1419,7 +1420,7 @@ PyObject* mGetKeyText(PyObject*, PyObject* args) {
         for (const char* c = key + 6; *c; ++c) t += char16_t(*c);
         return fromText(t);
     }
-    for (const char* c = key; *c; ++c) t += char16_t(std::toupper(static_cast<unsigned char>(*c)));
+    for (const char* c = key; *c; ++c) t += char16_t(tr::asciiToUpper(static_cast<unsigned char>(*c)));
     return fromText(t);
 }
 PyObject* mShowMousePointer(PyObject*, PyObject* args) {

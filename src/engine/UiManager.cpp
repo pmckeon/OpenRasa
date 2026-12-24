@@ -6,6 +6,7 @@
 
 #include "trformats.h"
 
+#include "asciichar.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -341,7 +342,7 @@ const tr::XmlNode* Manager::findTemplate(const std::string& templateName) const 
         if (id.size() != templateName.size()) continue;
         bool same = true;
         for (size_t i = 0; i < id.size() && same; ++i)
-            same = std::tolower(static_cast<unsigned char>(id[i])) == std::tolower(static_cast<unsigned char>(templateName[i]));
+            same = tr::asciiToLower(static_cast<unsigned char>(id[i])) == tr::asciiToLower(static_cast<unsigned char>(templateName[i]));
         if (same) found = &t;
     }
     return found;

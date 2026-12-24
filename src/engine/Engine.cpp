@@ -2,6 +2,7 @@
 #include "Engine.h"
 #include "DevEnv.h"
 #include "Gpu.h"
+#include <clocale>
 #include <Python.h>
 #include <frameobject.h>
 #include "ClientVersion.h"
@@ -28,6 +29,7 @@
 #include "assetlibrary.h"
 #include "Config.h"
 
+#include "asciichar.h"
 #include <SDL3/SDL.h>
 
 #ifdef _WIN32
@@ -82,7 +84,7 @@ PyObject* none() {
 }
 
 std::string lower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](char c) { return char(tolower(uint8_t(c))); });
+    std::transform(s.begin(), s.end(), s.begin(), [](char c) { return char(tr::asciiToLower(uint8_t(c))); });
     return s;
 }
 
@@ -279,11 +281,11 @@ std::string groupedFloat(float f) {
 // number starts the text or an int overflows. UNVERIFIED: misplaced group separators (MSVC sets failbit after reading them).
 bool readStreamNumber(const std::string& text, bool real, double& out) {
     size_t i = 0;
-    while (i < text.size() && std::isspace(uint8_t(text[i]))) ++i;
+    while (i < text.size() && tr::asciiIsSpace(uint8_t(text[i]))) ++i;
     std::string number;
     if (i < text.size() && (text[i] == '+' || text[i] == '-')) number += text[i++];
     bool digits = false;
-    while (i < text.size() && (std::isdigit(uint8_t(text[i])) || (text[i] == ',' && digits))) {
+    while (i < text.size() && (tr::asciiIsDigit(uint8_t(text[i])) || (text[i] == ',' && digits))) {
         if (text[i] != ',') {
             number += text[i];
             digits = true;
@@ -293,7 +295,7 @@ bool readStreamNumber(const std::string& text, bool real, double& out) {
     if (real) {
         if (i < text.size() && text[i] == '.') {
             number += text[i++];
-            while (i < text.size() && std::isdigit(uint8_t(text[i]))) {
+            while (i < text.size() && tr::asciiIsDigit(uint8_t(text[i]))) {
                 number += text[i++];
                 digits = true;
             }
@@ -302,8 +304,8 @@ bool readStreamNumber(const std::string& text, bool real, double& out) {
             size_t j = i + 1;
             std::string exponent = "e";
             if (j < text.size() && (text[j] == '+' || text[j] == '-')) exponent += text[j++];
-            if (j < text.size() && std::isdigit(uint8_t(text[j]))) {
-                while (j < text.size() && std::isdigit(uint8_t(text[j]))) exponent += text[j++];
+            if (j < text.size() && tr::asciiIsDigit(uint8_t(text[j]))) {
+                while (j < text.size() && tr::asciiIsDigit(uint8_t(text[j]))) exponent += text[j++];
                 number += exponent;
             }
         }
@@ -699,7 +701,7 @@ PyObject* noOp(PyObject*, PyObject*) { return none(); }
 std::string configValue(const std::string& v) {
     bool bare = v.empty() || v[0] != '.';
     for (char c : v)
-        if (!std::isalnum(static_cast<unsigned char>(c)) && !std::strchr(".,_-@:/", c)) bare = false;
+        if (!tr::asciiIsAlnum(static_cast<unsigned char>(c)) && !std::strchr(".,_-@:/", c)) bare = false;
     if (bare) return v;
     std::string out = "\"";
     for (char c : v) {
@@ -1572,7 +1574,7 @@ struct AutoConfigResult {
 // FUN_007bff70(&level, &width, &height, &rate, fullscreen): the level and a resolution for that kind of window.
 AutoConfigResult autoConfigurePick(bool fullscreen) {
     std::string d = adapterDescription;
-    for (char& c : d) c = char(std::toupper(static_cast<unsigned char>(c)));
+    for (char& c : d) c = char(tr::asciiToUpper(static_cast<unsigned char>(c)));
     int level = 1, n = 0;
     bool capWide = false;
     if (std::strstr(d.c_str(), "NVIDIA")) {
@@ -2244,6 +2246,36 @@ bool rayTracingCommand(const std::string& command, std::string arg) {
     rayTracingReply("Unknown ray tracing command /" + command + ". Commands: " + rayCommandList());
     return true;
 }
+// client.main.GameLoop calls locale.setlocale(locale.LC_ALL, '') - the user's Windows language. In retail Python has its own C runtime
+// (python24.dll), so that changes nothing in the exe; OpenRasa's Python shares the engine's runtime, and a language with a decimal comma
+// (Russian, German, French, ...) made every strtof / atof / sscanf of the engine stop at the "." - sky light intensities, light colours,
+// camera offsets read as whole numbers or 0: a black world with the camera at the feet (user report, 2026-12-24, Russian Windows).
+// Python 2.4 itself formats and reads floats without the C locale (PyOS_ascii_strtod / formatd), and the scripts never call
+// localeconv / locale.format / locale.atof, so the numeric category is put back to "C" after every setlocale: the scripts see the rest
+// of the user's locale as in retail, the engine's numbers stay as in retail. Installed on _locale before any script imports locale
+// (locale.py takes _locale's functions at import).
+PyObject* originalSetlocale = nullptr;
+PyObject* setlocaleHook(PyObject*, PyObject* args) {
+    PyObject* result = PyObject_CallObject(originalSetlocale, args);
+    std::setlocale(LC_NUMERIC, "C");
+    return result;
+}
+void keepNumericLocale() {
+    PyObject* module = PyImport_ImportModule(const_cast<char*>("_locale"));
+    if (!module) {
+        PyErr_Clear();
+        return;
+    }
+    if (PyObject* original = PyObject_GetAttrString(module, "setlocale")) {
+        originalSetlocale = original;
+        PyObject* hook = function("setlocale", setlocaleHook);
+        if (PyObject_SetAttrString(module, "setlocale", hook) != 0) PyErr_Print();
+        Py_DECREF(hook);
+    } else {
+        PyErr_Clear();
+    }
+    Py_DECREF(module);
+}
 // The hook: communicator.ProcessSlashCommand(commandStr) - commandStr is the chat line without its "/" (OnProcessChat). The command
 // word is split off at the first space and lowered as the original does; ray tracing commands are handled here, everything else goes
 // to the original function. OnProcessChat calls ProcessSlashCommand as a module global, so replacing the module attribute is enough.
@@ -2420,8 +2452,8 @@ PyObject* parseClientCommand(PyObject*, PyObject* args) {
     // manager like any option (applied at once, saved with client.cfg). Without an argument an on / off command switches and /cl_aniso
     // goes between off and 16x, /cl_bloom between off and 100. The new state is shown in the chat window as a system message (communicator.Recv_SystemMessage).
     std::string arg = arguments;
-    while (!arg.empty() && std::isspace(static_cast<unsigned char>(arg.back()))) arg.pop_back();
-    while (!arg.empty() && std::isspace(static_cast<unsigned char>(arg.front()))) arg.erase(arg.begin());
+    while (!arg.empty() && tr::asciiIsSpace(static_cast<unsigned char>(arg.back()))) arg.pop_back();
+    while (!arg.empty() && tr::asciiIsSpace(static_cast<unsigned char>(arg.front()))) arg.erase(arg.begin());
     const std::string a = lower(arg);
     auto onOff = [&](const char* name, const char* option, const char* label, std::string& reply) -> int {   // 1 on, 0 off, -1 bad
         bool on = !boolOptionValue(option, false);
@@ -3630,6 +3662,7 @@ void startPython(const std::string& gameFolder, const Callbacks& cb) {
         Py_DECREF(path);
     }
     pyprof::install();
+    keepNumericLocale();
 
     initOptionTypes();
     optionsManager = makeOptionsManager();

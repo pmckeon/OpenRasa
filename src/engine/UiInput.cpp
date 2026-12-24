@@ -10,6 +10,7 @@
 
 #include "Audio.h"
 
+#include "asciichar.h"
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_scancode.h>
@@ -1255,7 +1256,7 @@ std::string currentState;
 PyObject* router = nullptr;
 
 std::string lower(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : s) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
     return s;
 }
 
@@ -1348,7 +1349,7 @@ const ExtendedKeys& extendedKeys() {
             if (s >= SDL_SCANCODE_F16 && s <= SDL_SCANCODE_F24) name = "f" + std::to_string(16 + (s - SDL_SCANCODE_F16));
             else
                 for (const char* c = SDL_GetScancodeName(SDL_Scancode(s)); c && *c; ++c)
-                    if (std::isalnum(static_cast<unsigned char>(*c))) name += char(std::tolower(static_cast<unsigned char>(*c)));
+                    if (tr::asciiIsAlnum(static_cast<unsigned char>(*c))) name += char(tr::asciiToLower(static_cast<unsigned char>(*c)));
             if (name.empty() || taken.count(name) || k.codes.count(name)) name = "key" + std::to_string(s);
             k.names[kExtendedSdl + s] = name;
             k.codes[name] = kExtendedSdl + s;

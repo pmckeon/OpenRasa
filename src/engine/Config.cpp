@@ -10,6 +10,7 @@
 
 #include "assetlibrary.h"
 
+#include "asciichar.h"
 #include <cctype>
 #include <cmath>
 #include <ctime>
@@ -30,14 +31,14 @@ namespace {
 bool equalIgnoringCase(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i)
-        if (std::tolower(uint8_t(a[i])) != std::tolower(uint8_t(b[i]))) return false;
+        if (tr::asciiToLower(uint8_t(a[i])) != tr::asciiToLower(uint8_t(b[i]))) return false;
     return true;
 }
 
 // The CRT's character classes for a char the parser passes sign-extended: bytes above 0x7F come in negative, which the exe's
 // isalnum / islower index outside their table (UNVERIFIED what they read there) - taken as no class.
-bool isAlnum(int c) { return c >= 0 && c < 0x80 && std::isalnum(c); }
-bool isLower(int c) { return c >= 0 && c < 0x80 && std::islower(c); }
+bool isAlnum(int c) { return c >= 0 && c < 0x80 && tr::asciiIsAlnum(c); }
+bool isLower(int c) { return c >= 0 && c < 0x80 && tr::asciiIsLower(c); }
 bool isWordChar(int c) { return c != 0 && std::strchr(".,_-@:/", c) != nullptr; }   // 0x00bd7dc0
 
 // The bare-word terminators (std::string at 0x00d46c54, from 0x00bd7dc8).
@@ -634,7 +635,7 @@ PyObject* getItemAsBool(PyObject* self, PyObject* args) {
     const Item* i = of(self).item(str(args, 0), str(args, 1));
     if (!i) return PyBool_FromLong(PyObject_IsTrue(PyTuple_GET_ITEM(args, 2)));
     std::string v = i->value;
-    for (char& c : v) c = char(std::tolower(uint8_t(c)));
+    for (char& c : v) c = char(tr::asciiToLower(uint8_t(c)));
     return PyBool_FromLong(v == "true" || v == "yes" || v == "on" || v == "1");
 }
 PyObject* hasItemMethod(PyObject* self, PyObject* args) {

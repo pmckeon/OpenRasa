@@ -1,6 +1,7 @@
 // gamedata.cpp - see gamedata.h.
 #include "gamedata.h"
 
+#include "asciichar.h"
 #include <zlib.h>
 
 #include <algorithm>
@@ -822,8 +823,8 @@ private:
     }
     std::string identifier() {
         const size_t start = p_;
-        while (p_ < s_.size() && (std::isalnum(s_[p_]) || s_[p_] == '_')) ++p_;
-        if (start < p_ && std::isdigit(s_[start])) { p_ = start; return {}; }
+        while (p_ < s_.size() && (tr::asciiIsAlnum(s_[p_]) || s_[p_] == '_')) ++p_;
+        if (start < p_ && tr::asciiIsDigit(s_[start])) { p_ = start; return {}; }
         return std::string(reinterpret_cast<const char*>(s_.data()) + start, p_ - start);
     }
     Ref expression() {
@@ -890,7 +891,7 @@ private:
             });
             return dict;
         }
-        if (c == '-' || c == '+' || std::isdigit(static_cast<unsigned char>(c)) || (c == '.' && std::isdigit(s_[p_ + 1]))) return number();
+        if (c == '-' || c == '+' || tr::asciiIsDigit(static_cast<unsigned char>(c)) || (c == '.' && tr::asciiIsDigit(s_[p_ + 1]))) return number();
         if (c == '\'' || c == '"') return string(false);
         if ((c == 'u' || c == 'U' || c == 'r' || c == 'R') && p_ + 1 < s_.size()) {
             size_t q = p_;
@@ -920,7 +921,7 @@ private:
         const size_t start = p_;
         if (peek() == '-' || peek() == '+') { ++p_; skipSpace(false); }
         bool real = false;
-        while (p_ < s_.size() && (std::isalnum(s_[p_]) || s_[p_] == '.' ||
+        while (p_ < s_.size() && (tr::asciiIsAlnum(s_[p_]) || s_[p_] == '.' ||
                                   ((s_[p_] == '-' || s_[p_] == '+') && (s_[p_ - 1] == 'e' || s_[p_ - 1] == 'E')))) {
             if (s_[p_] == '.' || ((s_[p_] == 'e' || s_[p_] == 'E') && !(p_ > start + 1 && (s_[start + 1] == 'x' || s_[start + 1] == 'X')))) real = true;
             ++p_;
@@ -1421,7 +1422,7 @@ std::vector<std::pair<int32_t, std::string>> GameData::stringsWithExtension(cons
     std::vector<std::pair<int32_t, std::string>> out;
     const CompactStrings& table = compactStrings();
     const auto lower = [](std::string s) {
-        for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : s) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
         return s;
     };
     const std::string ext = lower(extension);
@@ -1608,12 +1609,12 @@ std::vector<GameData::UsablePackageUse> GameData::usablePackageUsers(const std::
     const py::Object* table = global("generated.client.usabledata", "specialFX");
     if (!table || table->kind != py::Kind::Dict) return out;
     std::string wanted = package;
-    for (char& ch : wanted) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : wanted) ch = char(tr::asciiToLower(static_cast<unsigned char>(ch)));
     for (const auto& e : table->entries) {
         const py::Object* key = e.first.get();
         if (!py::isInt(e.second.get()) || py::length(key) != 3) continue;
         std::string name = stringById(int32_t(py::asInt(e.second.get())));
-        for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        for (char& ch : name) ch = char(tr::asciiToLower(static_cast<unsigned char>(ch)));
         if (name != wanted) continue;
         UsablePackageUse u;
         u.classId = int32_t(py::asInt(py::item(key, 0)));
@@ -1698,7 +1699,7 @@ std::map<std::string, std::string> GameData::mapDisplayNames() {
     std::sort(contexts.begin(), contexts.end());
     for (const auto& [id, folder] : contexts) {
         std::string key = folder;
-        for (char& c : key) c = char(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : key) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
         if (names.count(key)) continue;
         const py::Object* name = py::dictGet(language, id);
         if (name && py::isString(name) && !py::asString(name).empty()) names[key] = py::asString(name);
@@ -1893,7 +1894,7 @@ int32_t GameData::meshSkeletonId(int32_t meshId) {
 std::vector<int32_t> GameData::meshStringIds(const std::string& meshName) {
     std::vector<int32_t> out;
     const auto lower = [](std::string s) {
-        for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : s) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
         return s;
     };
     const std::string want = lower(meshName);

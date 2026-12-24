@@ -7,7 +7,7 @@ if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT DEFINED VCPKG_TARGET_TRIPLET
     set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_SOURCE_DIR}/triplets" CACHE STRING "vcpkg triplet overlays")
 endif()
 
-project(OpenRasa VERSION 2.1.1 LANGUAGES C CXX)
+project(OpenRasa VERSION 2.1.2 LANGUAGES C CXX)
 
 # C++20 by default; the XP build's toolchain stops at C++17 (OPENRASA_CXX_STANDARD=17), which the code keeps to.
 set(OPENRASA_CXX_STANDARD 20 CACHE STRING "C++ standard (17 for the XP toolchain)")

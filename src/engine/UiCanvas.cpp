@@ -3,6 +3,7 @@
 
 #include "dds.h"
 
+#include "asciichar.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -26,7 +27,7 @@
 namespace {
 
 std::string lower(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : s) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
     return s;
 }
 
@@ -366,7 +367,7 @@ UiCanvas::~UiCanvas() {
 namespace {
 
 std::string lowerAscii(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : s) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
     return s;
 }
 

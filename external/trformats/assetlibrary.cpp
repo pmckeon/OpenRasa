@@ -1,6 +1,7 @@
 // assetlibrary.cpp - see assetlibrary.h.
 #include "assetlibrary.h"
 
+#include "asciichar.h"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -76,7 +77,7 @@ std::string ConfigFile::value(const std::string& sectionName, const std::string&
 
 uint32_t configKeyHash(const std::string& key) {
     uint32_t h = 5381;                                                    // FUN_007086b0
-    for (char c : key) h = h * 33u + uint32_t(int32_t(static_cast<signed char>(std::tolower(static_cast<unsigned char>(c)))));
+    for (char c : key) h = h * 33u + uint32_t(int32_t(static_cast<signed char>(tr::asciiToLower(static_cast<unsigned char>(c)))));
     return h;
 }
 

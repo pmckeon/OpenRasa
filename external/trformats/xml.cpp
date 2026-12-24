@@ -1,5 +1,6 @@
 #include "xml.h"
 
+#include "asciichar.h"
 #include <cctype>
 
 namespace tr {
@@ -40,7 +41,7 @@ public:
 private:
     [[noreturn]] void error(const std::string& what) const { throw FormatError("XML: " + what + " at offset " + std::to_string(pos_)); }
     bool startsWith(const char* s) const { return text_.compare(pos_, std::char_traits<char>::length(s), s) == 0; }
-    void skipSpace() { while (pos_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[pos_]))) ++pos_; }
+    void skipSpace() { while (pos_ < text_.size() && tr::asciiIsSpace(static_cast<unsigned char>(text_[pos_]))) ++pos_; }
     void skipPast(const char* end) {
         const size_t found = text_.find(end, pos_);
         if (found == std::string::npos) error(std::string("missing ") + end);
@@ -57,7 +58,7 @@ private:
     }
     std::string name() {
         const size_t start = pos_;
-        while (pos_ < text_.size() && (std::isalnum(static_cast<unsigned char>(text_[pos_])) || text_[pos_] == '_' || text_[pos_] == ':' ||
+        while (pos_ < text_.size() && (tr::asciiIsAlnum(static_cast<unsigned char>(text_[pos_])) || text_[pos_] == '_' || text_[pos_] == ':' ||
                                        text_[pos_] == '-' || text_[pos_] == '.'))
             ++pos_;
         if (pos_ == start) error("name expected");
@@ -79,8 +80,8 @@ private:
     }
     static std::string trimmed(const std::string& s) {
         size_t a = 0, b = s.size();
-        while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        while (a < b && tr::asciiIsSpace(static_cast<unsigned char>(s[a]))) ++a;
+        while (b > a && tr::asciiIsSpace(static_cast<unsigned char>(s[b - 1]))) --b;
         return s.substr(a, b - a);
     }
     void element(XmlNode& node) {

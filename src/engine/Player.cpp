@@ -16,6 +16,7 @@
 #include "trformats.h"
 #include "xml.h"
 
+#include "asciichar.h"
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -198,7 +199,7 @@ struct CameraProfile {
     std::vector<CameraKey> keys;
 };
 std::string lower(std::string v) {
-    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : v) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
     return v;
 }
 // TRasa::CameraProfileData::LoadProfiles (FUN_00551300): cameraprofiles.xml, cameraprofiles_custom.xml, cameraprofiles_internal.xml in that
@@ -504,7 +505,7 @@ PyObject* createUserController(PyObject*, PyObject* args) {
         const std::string lazy = s.option ? s.option("Client.Developer.TargetTweaks.LazyTime") : std::string();
         s.targetLazyTime = lazy.empty() ? 0.0f : float(std::atof(lazy.c_str()));
         const std::string pre = s.option ? s.option("Client.Developer.PreLoadTerrain") : std::string();
-        const std::string l = [&] { std::string t = pre; for (char& c : t) c = char(std::tolower((unsigned char)c)); return t; }();
+        const std::string l = [&] { std::string t = pre; for (char& c : t) c = char(tr::asciiToLower((unsigned char)c)); return t; }();
         if (l == "true" || l == "yes" || l == "on" || l == "1") world::setTerrainForceFullUpdate();
     }
     std::printf("[player] user controller for entity %llu, camera zoom %g, profile %s\n", (unsigned long long)s.entity, double(s.zoom),

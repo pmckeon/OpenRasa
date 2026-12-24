@@ -5,6 +5,7 @@
 #include "../engine/Assets.h"
 #include "../gpu/GpuD3D9.h"
 
+#include "asciichar.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -23,7 +24,7 @@ std::string& errorText() {
 }
 
 std::string lower(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : s) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
     return s;
 }
 

@@ -29,6 +29,7 @@
 #include "assetlibrary.h"
 #include "gamedata.h"
 
+#include "asciichar.h"
 #include <SDL3/SDL_timer.h>
 
 #include <cfloat>
@@ -129,7 +130,7 @@ void put(PyObject* stub, const char* name, PyCFunction fn, int flags = METH_VARA
 }
 
 std::string lower(std::string s) {
-    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : s) c = char(tr::asciiToLower(static_cast<unsigned char>(c)));
     return s;
 }
 

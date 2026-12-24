@@ -1,5 +1,13 @@
 # OpenRasa changelog
 
+## 2.1.2
+
+Changes since 2.1.1.
+
+### Fixed
+- A dark world with the camera at the feet on a computer set to a language with a decimal comma (Russian, German, French, ...), on Windows and Linux.
+- Text handling follows the original client on every Windows language: non-English letters in config files and mod data are read as the original reads them.
+
 ## 2.1.1
 
 Changes since 2.1.0.
